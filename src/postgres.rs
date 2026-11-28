@@ -775,13 +775,13 @@ where
                     let exists: bool = sqlx::query_scalar(&exists_sql)
                         .bind(&scope.storage_tenant_id.0)
                         .bind(&scope.authz_realm_id.0)
-                        .bind(&fields.0)
-                        .bind(&fields.1)
-                        .bind(&fields.2)
-                        .bind(&fields.3)
-                        .bind(&fields.4)
-                        .bind(&fields.5)
-                        .bind(&fields.6)
+                        .bind(&fields.object_namespace)
+                        .bind(&fields.object_id_json)
+                        .bind(&fields.relation)
+                        .bind(&fields.subject_kind)
+                        .bind(&fields.subject_namespace)
+                        .bind(&fields.subject_id_json)
+                        .bind(&fields.subject_relation)
                         .fetch_one(&mut **tx)
                         .await?;
                     if !exists {
@@ -794,13 +794,13 @@ where
                         sqlx::query(&insert_sql)
                             .bind(&scope.storage_tenant_id.0)
                             .bind(&scope.authz_realm_id.0)
-                            .bind(&fields.0)
-                            .bind(&fields.1)
-                            .bind(&fields.2)
-                            .bind(&fields.3)
-                            .bind(&fields.4)
-                            .bind(&fields.5)
-                            .bind(&fields.6)
+                            .bind(&fields.object_namespace)
+                            .bind(&fields.object_id_json)
+                            .bind(&fields.relation)
+                            .bind(&fields.subject_kind)
+                            .bind(&fields.subject_namespace)
+                            .bind(&fields.subject_id_json)
+                            .bind(&fields.subject_relation)
                             .bind(u64_to_i64(revision, "authorization revision")?)
                             .execute(&mut **tx)
                             .await?;
@@ -818,13 +818,13 @@ where
                     sqlx::query(&remove_sql)
                         .bind(&scope.storage_tenant_id.0)
                         .bind(&scope.authz_realm_id.0)
-                        .bind(&fields.0)
-                        .bind(&fields.1)
-                        .bind(&fields.2)
-                        .bind(&fields.3)
-                        .bind(&fields.4)
-                        .bind(&fields.5)
-                        .bind(&fields.6)
+                        .bind(&fields.object_namespace)
+                        .bind(&fields.object_id_json)
+                        .bind(&fields.relation)
+                        .bind(&fields.subject_kind)
+                        .bind(&fields.subject_namespace)
+                        .bind(&fields.subject_id_json)
+                        .bind(&fields.subject_relation)
                         .bind(u64_to_i64(revision, "authorization revision")?)
                         .execute(&mut **tx)
                         .await?;
@@ -1249,6 +1249,16 @@ struct SubjectFields {
     relation: String,
 }
 
+struct TupleFields {
+    object_namespace: String,
+    object_id_json: String,
+    relation: String,
+    subject_kind: String,
+    subject_namespace: String,
+    subject_id_json: String,
+    subject_relation: String,
+}
+
 fn subject_fields<I: Serialize>(subject: &TypedSubject<I>) -> Result<SubjectFields, RebacError> {
     Ok(match subject {
         TypedSubject::Entity(object) => SubjectFields {
@@ -1272,19 +1282,17 @@ fn subject_fields<I: Serialize>(subject: &TypedSubject<I>) -> Result<SubjectFiel
     })
 }
 
-fn tuple_fields<I: Serialize>(
-    tuple: &TypedTuple<I>,
-) -> Result<(String, String, String, String, String, String, String), RebacError> {
+fn tuple_fields<I: Serialize>(tuple: &TypedTuple<I>) -> Result<TupleFields, RebacError> {
     let subject = subject_fields(&tuple.subject)?;
-    Ok((
-        tuple.object.namespace.clone(),
-        encode(&tuple.object.id)?,
-        tuple.relation.clone(),
-        subject.kind,
-        subject.namespace,
-        subject.id,
-        subject.relation,
-    ))
+    Ok(TupleFields {
+        object_namespace: tuple.object.namespace.clone(),
+        object_id_json: encode(&tuple.object.id)?,
+        relation: tuple.relation.clone(),
+        subject_kind: subject.kind,
+        subject_namespace: subject.namespace,
+        subject_id_json: subject.id,
+        subject_relation: subject.relation,
+    })
 }
 
 fn row_to_binding(

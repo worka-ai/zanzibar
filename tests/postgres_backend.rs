@@ -119,7 +119,7 @@ fn schema() -> zanzibar::Schema {
 
 async fn engine() -> (PostgresRebacEngine, sqlx::PgPool, String) {
     let database_url = std::env::var("WORKA_TEST_POSTGRES_URL")
-        .unwrap_or_else(|_| "postgres://worka:worka@127.0.0.1:55432/worka_test".into());
+        .unwrap_or_else(|_| "postgres://worka:worka-test-only@127.0.0.1:55432/worka_test".into());
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&database_url)

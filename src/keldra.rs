@@ -120,7 +120,7 @@ impl IdentityCodec for ObjectId {
     }
 }
 
-/// Durable application credentials used to connect to one Keldra 0.24 cluster.
+/// Durable application credentials used to connect to one Keldra 0.25 cluster.
 #[derive(Clone)]
 pub struct KeldraRebacConfig {
     pub endpoint: String,

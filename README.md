@@ -1,17 +1,23 @@
 # Zanzibar for Rust
 
-Model application authorization as relationships, then let Keldra answer the
-question that matters: **may this subject perform this action on this object?**
+Model application authorization as relationships, then let the selected
+backend answer the question that matters: **may this subject perform this
+action on this object?**
 
 `zanzibar` is a typed Rust API for schemas, relationship tuples, consistency,
-and permission checks backed by Keldra 0.25.0. It suits applications whose access
-rules grow beyond a role column: shared documents, nested teams, delegated
-administration, tenant resources, public objects, and other relationship-based
-policies.
+and permission checks. It suits applications whose access rules grow beyond a
+role column: shared documents, nested teams, delegated administration, tenant
+resources, public objects, and other relationship-based policies. The same
+`RebacEngine` API has a Keldra 0.25.0 backend and an optional PostgreSQL
+backend.
 
-Keldra remains the durable authority and evaluates permissions server-side. The
-crate provides the application-facing model, authenticated connection, token
-refresh, exact schema bindings, atomic tuple mutations, and typed results.
+With Keldra, Keldra remains the durable authority and evaluates permissions
+server-side. With PostgreSQL, this crate stores and evaluates the graph in the
+application's selected PostgreSQL schema. Both backends implement the same
+schema, tuple, consistency, and permission-check contract. The PostgreSQL
+feature also exposes transaction-aware tuple mutation and batch-check methods
+for applications that need domain records and authorization tuples to commit
+in one PostgreSQL transaction.
 
 ## Capabilities
 
@@ -52,6 +58,40 @@ sending application credentials.
 Applications authenticate with the client ID and secret. Keldra exchanges them
 for short-lived bearer credentials; `KeldraRebacEngine` refreshes those
 credentials before they expire.
+
+## PostgreSQL backend
+
+The PostgreSQL backend is enabled by the default `postgres` feature. It uses the
+same typed `RebacEngine` operations as Keldra and requires a PostgreSQL pool and
+an isolated schema name. Call `prepare` only from an explicit migration or
+bootstrap command; normal service attachment should use the already prepared
+schema.
+
+```rust,no_run
+use sqlx::postgres::PgPoolOptions;
+use zanzibar::postgres::PostgresRebacEngine;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&std::env::var("DATABASE_URL")?)
+        .await?;
+    let engine = PostgresRebacEngine::<String>::new(pool, "worka_authz")?;
+    engine.prepare().await?;
+    Ok(())
+}
+```
+
+Disable default features to omit the PostgreSQL adapter and its SQLx dependency:
+
+```toml
+zanzibar = { version = "0.8.7", default-features = false }
+```
+
+The PostgreSQL integration tests use PostgreSQL 19. In Worka's repository, run
+`docker compose -f tests/persistence/compose.yaml up -d` before `cargo test`;
+the test suite then exercises the adapter against that disposable service.
 
 ## Define, bind, grant, and check
 
