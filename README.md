@@ -8,14 +8,14 @@ action on this object?**
 and permission checks. It suits applications whose access rules grow beyond a
 role column: shared documents, nested teams, delegated administration, tenant
 resources, public objects, and other relationship-based policies. The same
-`RebacEngine` API has a Keldra 0.25.0 backend and an optional PostgreSQL
+`RebacEngine` API has a Keldra 0.26.0 backend and an optional PostgreSQL
 backend.
 
 With Keldra, Keldra remains the durable authority and evaluates permissions
 server-side. With PostgreSQL, this crate stores and evaluates the graph in the
-application's selected PostgreSQL schema. Both backends implement the same
-schema, tuple, consistency, and permission-check contract. The PostgreSQL
-feature also exposes transaction-aware tuple mutation and batch-check methods
+application's selected PostgreSQL schema. Both backends use the same schema,
+tuple, and permission-check types. PostgreSQL supports revision-based
+consistency and exposes transaction-aware tuple mutation and batch-check methods
 for applications that need domain records and authorization tuples to commit
 in one PostgreSQL transaction.
 
@@ -29,35 +29,36 @@ in one PostgreSQL transaction.
 | Opaque and exact-path identities, including mixed tuples and schema selectors | Yes |
 | Atomic add/remove batches | Yes, up to 1,000 mutations |
 | Single and ordered batch permission checks | Yes, up to 1,000 checks |
-| Latest, at-least, and exact-revision consistency | Yes |
-| Filtered, revision-pinned tuple pagination | Yes |
+| Current-state permission checks (`Consistency::Latest`) | Yes |
+| Single-page filtered tuple reads | Yes, up to 1,000 tuples |
 | Automatic client-credential exchange and bearer refresh | Yes |
 
 ## Install
 
 ```sh
-cargo add zanzibar@0.8.7
+cargo add zanzibar@0.9
 cargo add tokio --features macros,rt-multi-thread
+cargo add serde_json
 ```
 
-The adapter targets Keldra 0.25.0. Start Keldra and provision a tenant owner by
-following Keldra's [five-minute setup](https://github.com/worka-ai/keldra#your-first-object-in-five-minutes).
-That flow gives the application three values:
+The adapter targets Keldra 0.26.0. Start Keldra and provision a tenant owner by
+following Keldra's [five-minute setup](https://github.com/keldra-store/keldra#run-a-local-node).
+Configure the endpoint, the exact tenant name and the file containing the
+provisioned tenant credential JSON:
 
 ```sh
 export KELDRA_ENDPOINT=http://127.0.0.1:50051
 export KELDRA_STORAGE_TENANT=example
-export KELDRA_CLIENT_ID=example-client
-export KELDRA_CLIENT_SECRET='the-secret-selected-during-provisioning'
+export KELDRA_CREDENTIALS_FILE=/secure/path/example-credentials.json
 ```
 
 Use the HTTP endpoint only for loopback development. For networked deployments,
 put Keldra behind a TLS terminator and configure its `https://` endpoint before
 sending application credentials.
 
-Applications authenticate with the client ID and secret. Keldra exchanges them
-for short-lived bearer credentials; `KeldraRebacEngine` refreshes those
-credentials before they expire.
+Applications exchange a tenant client secret for a short-lived access token.
+`KeldraRebacEngine` refreshes the token before it expires and checks that the
+authenticated tenant matches `KeldraRebacConfig.storage_tenant`.
 
 ## PostgreSQL backend
 
@@ -86,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Disable default features to omit the PostgreSQL adapter and its SQLx dependency:
 
 ```toml
-zanzibar = { version = "0.8.7", default-features = false }
+zanzibar = { version = "0.9", default-features = false }
 ```
 
 The PostgreSQL integration tests use PostgreSQL 19. In Worka's repository, run
@@ -97,7 +98,7 @@ the test suite then exercises the adapter against that disposable service.
 
 This complete example declares a writable `viewer` relation and a derived
 `can_read` permission. It binds the schema to one authorization realm, grants
-Alice access, and checks the permission at or after the mutation's revision.
+Alice access, and checks the permission after committing the mutation.
 
 ```rust,no_run
 use std::collections::BTreeSet;
@@ -113,11 +114,15 @@ use zanzibar::{
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tenant = std::env::var("KELDRA_STORAGE_TENANT")?;
+    let credentials = std::fs::read(std::env::var("KELDRA_CREDENTIALS_FILE")?)?;
+    let mut credentials: serde_json::Value = serde_json::from_slice(&credentials)?;
+    let serde_json::Value::String(client_secret) = credentials["client_secret"].take() else {
+        return Err("credential file is missing client_secret".into());
+    };
     let engine = KeldraRebacEngine::connect(KeldraRebacConfig {
         endpoint: std::env::var("KELDRA_ENDPOINT")?,
         storage_tenant: tenant.clone().into(),
-        client_id: std::env::var("KELDRA_CLIENT_ID")?,
-        client_secret: std::env::var("KELDRA_CLIENT_SECRET")?,
+        client_secret,
     })
     .await?;
 
@@ -163,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         namespace: "document".into(),
         id: "roadmap".into(),
     };
-    let written = engine
+    engine
         .mutate_tuples(MutateTuplesRequest::new(
             scope.clone(),
             vec![TupleUpdate::Add(Tuple {
@@ -182,19 +187,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 relation: "can_read".into(),
                 object: roadmap,
             },
-            Consistency::AtLeast(written.revision),
+            Consistency::Latest,
         )
         .await?;
 
     assert!(decision.allowed);
-    println!("allowed at authorization revision {}", decision.revision.0);
+    println!("Alice can read the roadmap");
     Ok(())
 }
 ```
 
-The application that performs a realm's first schema binding becomes that
-realm's owner. Later calls are authorised by Keldra's Zanzibar policy just like
-the data being protected.
+The tenant credential needs Keldra's `manage_authz` permission to manage
+schemas, bindings and tuples for the tenant.
 
 ## Schemas and relationships
 
@@ -239,12 +243,12 @@ async fn can_read(engine: &KeldraRebacEngine) -> Result<bool, zanzibar::RebacErr
 
 Connect this engine using the same `KeldraRebacConfig` and `connect` method.
 Use `exact_path` aliases consistently for schemas, tuples, reads and checks.
-Exact addresses explicitly retain tenant, bucket and relative path, including
-in usersets and exact subject selectors. Keldra enforces its existing scope
-and address rules; this adapter does not reinterpret or redirect an address.
-The legacy opaque-only reader reports an error if a response contains an
-exact path it cannot represent. For object-plus-tuple atomic writes, use the
-official `keldra` client's existing `AtomicWrite` API.
+Exact addresses retain tenant, bucket and relative path, including in usersets
+and exact subject selectors. The adapter verifies the address belongs to the
+authenticated tenant and sends its bucket and path using Keldra's native
+address type. The opaque-only reader reports an error if a response contains
+an exact path. To commit object and tuple changes together, stage both with the
+same explicit transaction using the `keldra` SDK before committing.
 
 A direct relation accepts stored tuples. Its selectors say which typed subjects
 are legal. A permission is derived from direct relations or other permissions:
@@ -263,35 +267,28 @@ check, so schema changes cannot silently overwrite a concurrent update.
 
 ## Consistency, batching, and retries
 
-Every tuple mutation and permission decision returns an `AuthzRevision`:
+Keldra 0.26 returns no reusable authorization revision. The adapter returns
+`None` for authorization revisions and accepts `Consistency::Latest` for
+reads and permission checks. It rejects `Consistency::AtLeast` and
+`Consistency::Exact`. Schema reference revisions and binding generations keep
+their existing meaning. For an existing binding, pass its generation when
+updating it.
 
-- `Consistency::Latest` evaluates current authoritative state.
-- `Consistency::AtLeast(revision)` requires state that includes a known write;
-  if the serving state is still behind, Keldra returns `RevisionUnavailable`.
-- `Consistency::Exact(revision)` evaluates only that current revision and fails
-  if it is no longer retained.
+`MutateTuplesRequest` requires a non-empty batch of up to 1,000 changes.
+Keldra commits the batch atomically. The adapter rejects authorization revision
+conditions and operation IDs before sending the mutation. If a response is
+uncertain, read current state before retrying. `check_many` evaluates up to
+1,000 checks together and returns decisions in request order.
 
-`MutateTuplesRequest` requires a non-empty batch. Keldra applies up to 1,000
-mutations atomically. An expected revision can protect changes against concurrent
-updates. An optional `with_operation_id` enables five-minute, RAM-only retry
-deduplication; it does not survive server restart. Without an ID or after that
-window, read current state after an uncertain response before retrying.
-`check_many` evaluates
-up to 1,000 checks at one revision while preserving request order.
+Tuple reads support an exact object or object namespace, relation, subject and
+subject namespace. The adapter returns a complete single page or an error. For
+more than 1,000 matches or when several pages are required, use the `keldra`
+SDK with an explicitly started transaction. Pass that transaction ID and the
+same filters to every request before closing the transaction. This continuation
+is tied to a transaction, and the token cannot be used as an authorization
+revision.
 
-Tuple reads are filtered and paginated. A continuation token pins its filters
-and revision, preventing a multi-page result from drifting silently.
-
-## Current scope
-
-Both opaque and exact-path authorization object IDs are supported through the
-models described above. Object/subject discovery and ordered tuple watches
-are outside the API; applications can use paged
-tuple reads for bounded inspection.
-
-With Keldra 0.25.0, create and bind new custom realms while one cluster node is
-active, then expand the cluster. Existing bound realms continue to operate
-across the cluster.
+Object and subject discovery and ordered tuple watches are outside the adapter.
 
 ## License
 

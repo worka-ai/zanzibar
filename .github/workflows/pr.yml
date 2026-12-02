@@ -83,43 +83,42 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Start Keldra 0.25.0 and provision an application
+      - name: Start Keldra 0.26.0 and provision a test tenant
         shell: bash
         env:
-          KELDRA_IMAGE: ghcr.io/keldra-store/keldra:0.25.0
-          KELDRA_E2E_CLIENT_SECRET: zanzibar-ci-owner-secret-with-at-least-32-bytes
+          KELDRA_IMAGE: ghcr.io/keldra-store/keldra:0.26.0
         run: |
           set -euo pipefail
 
           qualification_dir="${RUNNER_TEMP}/zanzibar-keldra-e2e"
-          data_dir="${qualification_dir}/data"
-          signing_key="${qualification_dir}/token-signing-key"
-          mkdir -p "${data_dir}"
-          head -c 64 /dev/urandom >"${signing_key}"
-          chmod 0600 "${signing_key}"
+          node_dir="${qualification_dir}/node"
+          mkdir -p "${node_dir}/data"
+          openssl rand -hex 32 >"${node_dir}/jwt-signing-key"
+          chmod 0600 "${node_dir}/jwt-signing-key"
+          cat >"${node_dir}/config.yaml" <<'YAML'
+          machine_id: 1
+          node_id: 1
+          data_dir: data
+          jwt_signing_key_file: jwt-signing-key
+          cluster_id: zanzibar-ci
+          YAML
 
           docker pull "${KELDRA_IMAGE}"
           docker run --rm --user 0 \
-            --volume "${qualification_dir}:/qualification" \
-            "${KELDRA_IMAGE}" chown -R 10001:10001 \
-              /qualification/data /qualification/token-signing-key
+            --volume "${node_dir}:/var/lib/keldra" \
+            "${KELDRA_IMAGE}" chown -R 10001:10001 /var/lib/keldra
 
           docker run --detach --name zanzibar-keldra-e2e \
             --publish 127.0.0.1:50051:50051 \
-            --env KELDRA_LISTEN=0.0.0.0:50051 \
-            --env KELDRA_PEER_LISTEN=127.0.0.1:50052 \
-            --env KELDRA_DATA_DIR=/var/lib/keldra \
-            --env KELDRA_NODE_ID=1 \
-            --env KELDRA_TOKEN_SIGNING_KEY_FILE=/run/secrets/keldra-token-signing-key \
-            --env KELDRA_RUN_SYSTEM_BOOTSTRAP=true \
-            --volume "${data_dir}:/var/lib/keldra" \
-            --volume "${signing_key}:/run/secrets/keldra-token-signing-key:ro" \
+            --volume "${node_dir}:/var/lib/keldra" \
             "${KELDRA_IMAGE}"
 
+          ready=0
           for _ in $(seq 1 90); do
-            if docker exec zanzibar-keldra-e2e \
-              test -f /var/lib/keldra/system-bootstrap-credential.json
+            if docker exec zanzibar-keldra-e2e bash -c \
+              'test -f /var/lib/keldra/data/system-bootstrap-credential.json && exec 3<>/dev/tcp/127.0.0.1/50051' 2>/dev/null
             then
+              ready=1
               break
             fi
             if ! docker inspect --format '{{.State.Running}}' zanzibar-keldra-e2e \
@@ -130,43 +129,35 @@ jobs:
             fi
             sleep 1
           done
-          docker exec zanzibar-keldra-e2e \
-            test -f /var/lib/keldra/system-bootstrap-credential.json
-
-          provisioned=0
-          for _ in $(seq 1 30); do
-            if output="$(docker exec \
-              --env "KELDRA_NEW_CLIENT_SECRET=${KELDRA_E2E_CLIENT_SECRET}" \
-              zanzibar-keldra-e2e \
-              keldra --endpoint http://127.0.0.1:50051 \
-                --credentials-file /var/lib/keldra/system-bootstrap-credential.json \
-                provision-tenant zanzibar-ci zanzibar-ci-owner \
-                  zanzibar-ci-client 2>&1)" \
-              && grep -Fq 'tenant=zanzibar-ci' <<<"${output}"
-            then
-              provisioned=1
-              break
-            fi
-            sleep 1
-          done
-          if [[ "${provisioned}" != "1" ]]; then
+          if [[ "${ready}" != 1 ]]; then
             docker logs zanzibar-keldra-e2e
             exit 1
           fi
 
-          docker exec --user 0 zanzibar-keldra-e2e \
-            rm /var/lib/keldra/system-bootstrap-credential.json
+          docker exec zanzibar-keldra-e2e \
+            keldra --endpoint http://127.0.0.1:50051 \
+              --credentials-file /var/lib/keldra/data/system-bootstrap-credential.json \
+              provision-tenant zanzibar-ci --output /var/lib/keldra/tenant-credentials.json
+
+          secret_file="${qualification_dir}/client-secret"
+          (
+            umask 077
+            docker exec zanzibar-keldra-e2e cat /var/lib/keldra/tenant-credentials.json \
+              | jq -erj '.client_secret | select(type == "string" and length > 0)' >"${secret_file}"
+          )
+          docker exec zanzibar-keldra-e2e \
+            rm /var/lib/keldra/data/system-bootstrap-credential.json \
+               /var/lib/keldra/tenant-credentials.json
 
           {
             echo 'KELDRA_E2E_GRPC=http://127.0.0.1:50051'
             echo 'KELDRA_E2E_TENANT=zanzibar-ci'
-            echo 'KELDRA_E2E_CLIENT_ID=zanzibar-ci-client'
-            echo "KELDRA_E2E_CLIENT_SECRET=${KELDRA_E2E_CLIENT_SECRET}"
+            printf 'KELDRA_E2E_CLIENT_SECRET_FILE=%s\n' "${secret_file}"
           } >>"${GITHUB_ENV}"
 
       - name: Run Keldra backend tests
         run: >-
-          cargo test --test keldra_backend --
+          cargo test --test keldra_backend --test exact_path_backend --
           --ignored --nocapture --test-threads=1
 
       - name: Dump Keldra logs

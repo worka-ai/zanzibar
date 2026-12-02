@@ -289,7 +289,7 @@ where
                     schema_revision: SchemaRevision(schema_revision),
                     schema_digest: digest,
                 },
-                revision: AuthzRevision(revision),
+                revision: Some(AuthzRevision(revision)),
             });
         }
 
@@ -329,7 +329,7 @@ where
                 schema_revision: SchemaRevision(schema_revision),
                 schema_digest: digest,
             },
-            revision: AuthzRevision(revision),
+            revision: Some(AuthzRevision(revision)),
         })
     }
 
@@ -443,7 +443,7 @@ where
                 schema_ref,
                 binding_generation: BindingGeneration(generation),
             },
-            revision: AuthzRevision(revision),
+            revision: Some(AuthzRevision(revision)),
         })
     }
 
@@ -606,7 +606,7 @@ where
         tx.commit().await?;
         Ok(TypedReadTuplesPage {
             tuples,
-            revision: AuthzRevision(revision),
+            revision: Some(AuthzRevision(revision)),
             next_page_token,
         })
     }
@@ -730,7 +730,7 @@ where
                 let revision =
                     i64_to_u64(row.try_get("result_revision")?, "authorization revision")?;
                 return Ok(MutateTuplesResult {
-                    revision: AuthzRevision(revision),
+                    revision: Some(AuthzRevision(revision)),
                     replayed: true,
                     replay_guarantee_expires_at: None,
                 });
@@ -847,7 +847,7 @@ where
                 .await?;
         }
         Ok(MutateTuplesResult {
-            revision: AuthzRevision(revision),
+            revision: Some(AuthzRevision(revision)),
             replayed: false,
             replay_guarantee_expires_at: None,
         })
@@ -906,7 +906,7 @@ where
         }
         Ok(CheckManyResult {
             decisions,
-            revision: AuthzRevision(revision),
+            revision: Some(AuthzRevision(revision)),
         })
     }
 

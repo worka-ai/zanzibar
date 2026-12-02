@@ -102,7 +102,7 @@ impl<I> TypedSubject<I> {
     }
 }
 impl TypedSubject<String> {
-    /// The legacy opaque ID accessor, including the reserved public ID.
+    /// The opaque ID accessor, including the reserved public ID.
     pub fn id(&self) -> &str {
         match self {
             Self::Entity(object) | Self::Userset { object, .. } => &object.id,
@@ -270,7 +270,7 @@ pub enum RebacError {
     InvalidReadRequest(String),
     #[error("authorization revision expired: {0}")]
     RevisionExpired(String),
-    #[error("authorization revision is not available yet: {0}")]
+    #[error("authorization revision is unavailable: {0}")]
     RevisionUnavailable(String),
     #[error("authorization conflict: {0}")]
     Conflict(String),
@@ -401,13 +401,15 @@ pub struct SchemaBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutSchemaResult {
     pub schema_ref: SchemaRef,
-    pub revision: AuthzRevision,
+    /// Reusable authorization revision when the backend provides one.
+    pub revision: Option<AuthzRevision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindSchemaResult {
     pub binding: SchemaBinding,
-    pub revision: AuthzRevision,
+    /// Reusable authorization revision when the backend provides one.
+    pub revision: Option<AuthzRevision>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,7 +508,8 @@ impl<I> TypedReadTuplesRequest<I> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedReadTuplesPage<I> {
     pub tuples: Vec<TypedTuple<I>>,
-    pub revision: AuthzRevision,
+    /// Reusable authorization revision when the backend provides one.
+    pub revision: Option<AuthzRevision>,
     pub next_page_token: Option<String>,
 }
 pub type ReadTuplesPage = TypedReadTuplesPage<String>;
@@ -547,8 +550,8 @@ impl<I> TypedMutateTuplesRequest<I> {
         self
     }
 
-    /// Requests five-minute, RAM-only replay protection for this command.
-    /// This is not durable and does not survive server restart.
+    /// Requests replay protection on backends that support operation IDs.
+    /// The Keldra 0.26 adapter rejects this option.
     pub fn with_operation_id(
         mut self,
         operation_id: impl Into<String>,
@@ -603,25 +606,27 @@ impl<I> TypedMutateTuplesRequest<I> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutateTuplesResult {
-    pub revision: AuthzRevision,
-    /// Whether this response reused an earlier result held in server RAM.
+    /// Reusable authorization revision when the backend provides one.
+    pub revision: Option<AuthzRevision>,
+    /// Whether the backend reused an earlier result.
     pub replayed: bool,
-    /// End of the five-minute RAM-only replay window, when an ID was supplied.
-    /// This is not a durable guarantee and does not survive server restart.
+    /// End of the replay window when the backend provides one.
     pub replay_guarantee_expires_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckDecision {
     pub allowed: bool,
-    pub revision: AuthzRevision,
+    /// Reusable authorization revision when the backend provides one.
+    pub revision: Option<AuthzRevision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckManyResult {
-    /// Decisions retain request order and were evaluated at `revision`.
+    /// Decisions retain request order.
     pub decisions: Vec<bool>,
-    pub revision: AuthzRevision,
+    /// Reusable authorization revision when the backend provides one.
+    pub revision: Option<AuthzRevision>,
 }
 
 #[async_trait]
@@ -903,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_legacy_parts_remain_available_with_optional_operation_id() {
+    fn mutation_parts_remain_available_with_optional_operation_id() {
         let scope = AuthzScope::new("tenant", "default");
         let request = MutateTuplesRequest::new(scope.clone(), vec![TupleUpdate::Add(tuple())])
             .unwrap()
@@ -916,12 +921,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_empty_constructors_and_struct_literals_remain_concrete() {
+    fn opaque_model_constructors_and_struct_literals_remain_concrete() {
         let object = Object {
             namespace: "document".into(),
-            id: "legacy".into(),
+            id: "document".into(),
         };
-        assert_eq!(object.id, "legacy");
+        assert_eq!(object.id, "document");
         let schema = Schema::default();
         let builder = SchemaBuilder::new();
         let namespace = NamespaceDefinition::new();
@@ -993,7 +998,7 @@ mod tests {
             });
         let page = ep::ReadTuplesPage {
             tuples: vec![tuple.clone()],
-            revision: AuthzRevision(4),
+            revision: Some(AuthzRevision(4)),
             next_page_token: None,
         };
         assert!(matches!(
