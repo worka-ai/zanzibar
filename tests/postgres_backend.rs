@@ -162,11 +162,14 @@ async fn postgres_current_api_preserves_typed_checks_versions_replays_and_cursor
         .await
         .unwrap();
     assert_eq!(same.schema_ref, published.schema_ref);
+    assert!(published.revision.is_some());
+    assert_eq!(same.revision, published.revision);
 
     let bound = engine
         .bind_schema(&scope, published.schema_ref.clone(), None)
         .await
         .unwrap();
+    assert!(bound.revision.is_some());
     assert_eq!(
         engine.get_schema_binding(&scope).await.unwrap(),
         bound.binding
@@ -211,9 +214,10 @@ async fn postgres_current_api_preserves_typed_checks_versions_replays_and_cursor
     .with_operation_id("seed-1")
     .unwrap();
     let written = engine.mutate_tuples(seed.clone()).await.unwrap();
+    let written_revision = written.revision.expect("PostgreSQL returns a revision");
     let replayed = engine.mutate_tuples(seed).await.unwrap();
     assert!(replayed.replayed);
-    assert_eq!(replayed.revision, written.revision);
+    assert_eq!(replayed.revision, Some(written_revision));
 
     let checked = engine
         .check_many(
@@ -245,12 +249,12 @@ async fn postgres_current_api_preserves_typed_checks_versions_replays_and_cursor
                     object: doc.clone(),
                 },
             ],
-            Consistency::AtLeast(written.revision),
+            Consistency::AtLeast(written_revision),
         )
         .await
         .unwrap();
     assert_eq!(checked.decisions, vec![true, true, true, true, true]);
-    assert_eq!(checked.revision, written.revision);
+    assert_eq!(checked.revision, Some(written_revision));
 
     let request = ReadTuplesRequest::new(scope.clone())
         .with_filter(TupleFilter {
@@ -260,6 +264,7 @@ async fn postgres_current_api_preserves_typed_checks_versions_replays_and_cursor
         .with_page_size(2)
         .unwrap();
     let first = engine.read_tuples(request.clone()).await.unwrap();
+    assert_eq!(first.revision, Some(written_revision));
     assert_eq!(first.tuples.len(), 2);
     let token = first.next_page_token.clone().unwrap();
     let second = engine
@@ -295,11 +300,12 @@ async fn postgres_current_api_preserves_typed_checks_versions_replays_and_cursor
                 relation: "read".into(),
                 object: doc.clone(),
             },
-            Consistency::Exact(written.revision),
+            Consistency::Exact(written_revision),
         )
         .await
         .unwrap();
     assert!(historical.allowed);
+    assert_eq!(historical.revision, Some(written_revision));
     let latest = engine
         .check(
             &scope,
@@ -313,6 +319,7 @@ async fn postgres_current_api_preserves_typed_checks_versions_replays_and_cursor
         .await
         .unwrap();
     assert!(!latest.allowed);
+    assert!(removed.revision.is_some());
     assert_eq!(latest.revision, removed.revision);
 
     let mismatched_replay = MutateTuplesRequest::new(
@@ -394,10 +401,11 @@ async fn postgres_transaction_extension_uses_the_callers_commit_boundary() {
     );
 
     let mut committed = pool.begin().await.unwrap();
-    engine
+    let written = engine
         .mutate_tuples_in_transaction(&mut committed, request)
         .await
         .unwrap();
+    assert!(written.revision.is_some());
     let inside = engine
         .check_many_in_transaction(
             &mut committed,
@@ -408,6 +416,7 @@ async fn postgres_transaction_extension_uses_the_callers_commit_boundary() {
         .await
         .unwrap();
     assert_eq!(inside.decisions, [true]);
+    assert_eq!(inside.revision, written.revision);
     committed.commit().await.unwrap();
     assert!(
         engine

@@ -13,43 +13,45 @@ fn path(namespace: &str, tenant: &str, bucket: &str, path: &str) -> typed::Objec
 }
 
 #[test]
-fn exact_identity_preserves_wire_kind_and_all_address_components() {
-    let object = path("document", "tenant-a", "documents", "folders/report.json");
-    let wire = object_to_proto(object.clone());
+fn exact_identity_uses_the_authenticated_tenant_for_its_wire_address() {
+    let tenant = "tenant-a";
+    let object = path("document", tenant, "documents", "folders/report.json");
+    let wire = object_to_proto(object.clone(), tenant).unwrap();
     assert!(matches!(&wire.id, Some(Id::ExactPath(address))
-        if address.tenant == "tenant-a" && address.bucket == "documents"
-        && address.path == "folders/report.json"));
-    assert_eq!(object_from_proto::<ObjectId>(wire.clone()).unwrap(), object);
-    assert!(object_from_proto::<String>(wire).is_err());
+        if address.bucket == "documents" && address.path == "folders/report.json"));
+    assert_eq!(
+        object_from_proto::<ObjectId>(wire.clone(), tenant).unwrap(),
+        object
+    );
+    assert!(object_from_proto::<String>(wire, tenant).is_err());
+    let other_tenant = path("document", "tenant-b", "documents", "folders/report.json");
+    assert!(matches!(
+        object_to_proto(other_tenant, tenant),
+        Err(RebacError::PermissionDenied(_))
+    ));
     for other in [
-        path("document", "tenant-b", "documents", "folders/report.json"),
-        path("document", "tenant-a", "other", "folders/report.json"),
-        path("document", "tenant-a", "documents", "other.json"),
+        path("document", tenant, "other", "folders/report.json"),
+        path("document", tenant, "documents", "other.json"),
         typed::Object {
             namespace: "document".into(),
             id: "folders/report.json".into(),
         },
     ] {
-        assert_ne!(object_to_proto(other), object_to_proto(object.clone()));
+        assert_ne!(
+            object_to_proto(other, tenant).unwrap(),
+            object_to_proto(object.clone(), tenant).unwrap(),
+        );
     }
 }
 
 #[test]
-fn subject_namespace_filter_is_encoded_and_requires_server_echo() {
-    let filter =
-        tuple_filter_to_proto(typed::TupleFilter::default().with_subject_namespace("user"));
+fn subject_namespace_filter_is_encoded() {
+    let filter = tuple_filter_to_proto(
+        typed::TupleFilter::default().with_subject_namespace("user"),
+        "tenant",
+    )
+    .unwrap();
     assert_eq!(filter.subject_namespace.as_deref(), Some("user"));
-    assert!(crate::keldra::require_applied_subject_namespace(None, None).is_ok());
-    assert!(crate::keldra::require_applied_subject_namespace(None, Some("user")).is_err());
-    assert!(crate::keldra::require_applied_subject_namespace(Some("user"), Some("user")).is_ok());
-    assert!(matches!(
-        crate::keldra::require_applied_subject_namespace(Some("user"), None),
-        Err(RebacError::Internal(_))
-    ));
-    assert!(matches!(
-        crate::keldra::require_applied_subject_namespace(Some("user"), Some("team")),
-        Err(RebacError::Internal(_))
-    ));
 }
 
 #[test]
@@ -73,32 +75,39 @@ fn mixed_tuple_mutations_filters_checks_and_usersets_preserve_identity() {
             relation: "viewer".into(),
             subject: subject.clone(),
         };
-        assert_eq!(
-            tuple_from_proto::<ObjectId>(tuple_to_proto(tuple.clone())).unwrap(),
-            tuple
-        );
+        let wire = tuple_to_proto(tuple.clone(), "tenant").unwrap();
+        assert_eq!(tuple_from_proto::<ObjectId>(wire, "tenant").unwrap(), tuple);
         for update in [
             typed::TupleUpdate::Add(tuple.clone()),
             typed::TupleUpdate::Remove(tuple.clone()),
         ] {
-            let wire = tuple_update_to_proto(update).unwrap();
+            let wire = tuple_update_to_proto(update, "tenant").unwrap();
             let tuple_wire = match wire.operation.unwrap() {
                 Operation::Add(t) | Operation::Remove(t) => t,
             };
-            assert_eq!(tuple_from_proto::<ObjectId>(tuple_wire).unwrap(), tuple);
+            assert_eq!(
+                tuple_from_proto::<ObjectId>(tuple_wire, "tenant").unwrap(),
+                tuple
+            );
         }
-        let mut filter = tuple_filter_to_proto(typed::TupleFilter {
-            object: Some(typed::ObjectFilter::Exact(object.clone())),
-            relation: Some("viewer".into()),
-            subject: Some(subject.clone()),
-            subject_namespace: Some("user".into()),
-        });
+        let mut filter = tuple_filter_to_proto(
+            typed::TupleFilter {
+                object: Some(typed::ObjectFilter::Exact(object.clone())),
+                relation: Some("viewer".into()),
+                subject: Some(subject.clone()),
+                subject_namespace: Some("user".into()),
+            },
+            "tenant",
+        )
+        .unwrap();
         assert_eq!(
             filter.object.take().unwrap().selection,
-            Some(Selection::Exact(object_to_proto(object.clone())))
+            Some(Selection::Exact(
+                object_to_proto(object.clone(), "tenant").unwrap()
+            ))
         );
         assert_eq!(
-            subject_from_proto::<ObjectId>(filter.subject.take().unwrap()).unwrap(),
+            subject_from_proto::<ObjectId>(filter.subject.take().unwrap(), "tenant").unwrap(),
             subject
         );
         assert_eq!(filter.relation.take().as_deref(), Some("viewer"));
@@ -113,12 +122,15 @@ fn mixed_tuple_mutations_filters_checks_and_usersets_preserve_identity() {
             relation: "viewer".into(),
             subject: subject.clone(),
         };
-        let check = check_to_proto(request);
-        if matches!(subject, typed::Subject::Userset { .. }) {
-            assert!(matches!(check, Err(RebacError::InvalidTuple(_))));
-        } else {
-            assert_eq!(check.unwrap().object, Some(object_to_proto(object.clone())));
-        }
+        let check = check_to_proto(request, "tenant").unwrap();
+        assert_eq!(
+            check.object,
+            Some(object_to_proto(object.clone(), "tenant").unwrap())
+        );
+        assert_eq!(
+            subject_from_proto(check.subject.unwrap(), "tenant").unwrap(),
+            subject
+        );
     }
 }
 
@@ -150,7 +162,10 @@ fn schema_exact_selectors_round_trip_in_both_identity_positions() {
             ),
         )
         .build();
-    let wire = schema_to_proto(&schema).unwrap();
-    assert!(schema_from_proto::<String>(wire.clone()).is_err());
-    assert_eq!(schema_from_proto::<ObjectId>(wire).unwrap(), schema);
+    let wire = schema_to_proto(&schema, "tenant").unwrap();
+    assert!(schema_from_proto::<String>(wire.clone(), "tenant").is_err());
+    assert_eq!(
+        schema_from_proto::<ObjectId>(wire, "tenant").unwrap(),
+        schema
+    );
 }

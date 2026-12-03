@@ -95,13 +95,16 @@ fn schema(exact_service: ep::Subject) -> ep::Schema {
 }
 
 #[tokio::test]
-#[ignore = "requires KELDRA_E2E_GRPC, KELDRA_E2E_TENANT, KELDRA_E2E_CLIENT_ID and KELDRA_E2E_CLIENT_SECRET"]
+#[ignore = "requires KELDRA_E2E_GRPC, KELDRA_E2E_TENANT, KELDRA_E2E_CLIENT_SECRET_FILE"]
 async fn exact_paths_round_trip_through_schema_mutation_reads_and_checks() {
     let endpoint = std::env::var("KELDRA_E2E_GRPC").expect("KELDRA_E2E_GRPC");
     let tenant = std::env::var("KELDRA_E2E_TENANT").expect("KELDRA_E2E_TENANT");
-    let client_id = std::env::var("KELDRA_E2E_CLIENT_ID").expect("KELDRA_E2E_CLIENT_ID");
-    let client_secret =
-        std::env::var("KELDRA_E2E_CLIENT_SECRET").expect("KELDRA_E2E_CLIENT_SECRET");
+    let client_secret_file =
+        std::env::var_os("KELDRA_E2E_CLIENT_SECRET_FILE").expect("KELDRA_E2E_CLIENT_SECRET_FILE");
+    let client_secret = std::fs::read_to_string(client_secret_file)
+        .expect("read test tenant client secret")
+        .trim()
+        .to_owned();
     let unique = format!(
         "exact-{}-{}",
         SystemTime::now()
@@ -114,7 +117,7 @@ async fn exact_paths_round_trip_through_schema_mutation_reads_and_checks() {
     let channel = ::keldra::connect_channel(&endpoint)
         .await
         .expect("public channel");
-    let token = ::keldra::exchange_client_credentials(channel.clone(), &client_id, &client_secret)
+    let token = ::keldra::exchange_client_credentials(channel.clone(), &client_secret)
         .await
         .expect("credential exchange")
         .access_token;
@@ -133,7 +136,6 @@ async fn exact_paths_round_trip_through_schema_mutation_reads_and_checks() {
     let engine = ep::KeldraRebacEngine::connect(KeldraRebacConfig {
         endpoint,
         storage_tenant: storage_tenant.clone(),
-        client_id,
         client_secret,
     })
     .await
@@ -195,7 +197,8 @@ async fn exact_paths_round_trip_through_schema_mutation_reads_and_checks() {
         )
         .await
         .expect("mixed exact and opaque mutation batch");
-    let consistency = Consistency::AtLeast(written.revision);
+    assert!(written.revision.is_none());
+    let consistency = Consistency::Latest;
     let check = |subject, object, relation: &str| ep::CheckRequest {
         subject,
         object,
@@ -250,34 +253,24 @@ async fn exact_paths_round_trip_through_schema_mutation_reads_and_checks() {
         .await
         .expect("exact path and userset filters");
     assert_eq!(exact.tuples, vec![rows[1].clone()]);
-    let mut request = ep::ReadTuplesRequest::new(scope.clone())
-        .with_consistency(consistency)
-        .with_page_size(1)
-        .unwrap()
-        .with_filter(ep::TupleFilter {
-            object: Some(ep::ObjectFilter::Namespace("document".into())),
-            ..Default::default()
-        });
-    let mut found = HashSet::new();
-    let mut pages = 0;
-    loop {
-        pages += 1;
-        assert!(pages <= 4, "namespace pagination must terminate");
-        let page = engine
-            .read_tuples(request.clone())
-            .await
-            .expect("mixed namespace page");
-        assert_eq!(page.tuples.len(), 1);
-        for row in page.tuples {
-            assert!(found.insert(row), "duplicate paginated tuple");
-        }
-        match page.next_page_token {
-            Some(token) => request.page_token = Some(token),
-            None => break,
-        }
-    }
+    let request = ep::ReadTuplesRequest::new(scope.clone()).with_filter(ep::TupleFilter {
+        object: Some(ep::ObjectFilter::Namespace("document".into())),
+        ..Default::default()
+    });
+    let incomplete = engine
+        .read_tuples(request.clone().with_page_size(1).unwrap())
+        .await;
+    assert!(matches!(
+        incomplete,
+        Err(zanzibar::RebacError::InvalidReadRequest(_))
+    ));
+    let page = engine
+        .read_tuples(request.with_page_size(3).unwrap())
+        .await
+        .expect("read all three exact-path and opaque document tuples");
+    assert!(page.next_page_token.is_none());
+    let found: HashSet<_> = page.tuples.into_iter().collect();
     assert_eq!(found, rows[1..].iter().cloned().collect());
-    assert_eq!(pages, 3);
     let removed = engine
         .mutate_tuples(
             ep::MutateTuplesRequest::new(
@@ -288,12 +281,13 @@ async fn exact_paths_round_trip_through_schema_mutation_reads_and_checks() {
         )
         .await
         .expect("remove mixed identity batch");
+    assert!(removed.revision.is_none());
     assert!(
         !engine
             .check(
                 &scope,
                 check(user("alice"), document.clone(), "read"),
-                Consistency::AtLeast(removed.revision)
+                Consistency::Latest
             )
             .await
             .unwrap()
@@ -302,7 +296,7 @@ async fn exact_paths_round_trip_through_schema_mutation_reads_and_checks() {
     let empty = engine
         .read_tuples(
             ep::ReadTuplesRequest::new(scope)
-                .with_consistency(Consistency::AtLeast(removed.revision))
+                .with_consistency(Consistency::Latest)
                 .with_filter(ep::TupleFilter {
                     object: Some(ep::ObjectFilter::Exact(document)),
                     ..Default::default()
