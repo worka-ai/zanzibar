@@ -551,7 +551,7 @@ impl<I> TypedMutateTuplesRequest<I> {
     }
 
     /// Requests replay protection on backends that support operation IDs.
-    /// The Keldra 0.26 adapter rejects this option.
+    /// The Keldra 0.27 adapter rejects this option.
     pub fn with_operation_id(
         mut self,
         operation_id: impl Into<String>,

@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      keldra_image:
+        description: Registry image reference for the Keldra 0.27 live tests
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -77,18 +83,22 @@ jobs:
         run: cargo test --all-features
 
       - name: Log in to GitHub Container Registry
+        if: ${{ inputs.keldra_image != '' }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Start Keldra 0.26.0 and provision a test tenant
+      - name: Start Keldra 0.27 and provision a test tenant
+        if: ${{ inputs.keldra_image != '' }}
         shell: bash
         env:
-          KELDRA_IMAGE: ghcr.io/keldra-store/keldra:0.26.0
+          KELDRA_IMAGE: ${{ inputs.keldra_image }}
         run: |
           set -euo pipefail
+
+          docker pull "${KELDRA_IMAGE}"
 
           qualification_dir="${RUNNER_TEMP}/zanzibar-keldra-e2e"
           node_dir="${qualification_dir}/node"
@@ -103,10 +113,13 @@ jobs:
           cluster_id: zanzibar-ci
           YAML
 
-          docker pull "${KELDRA_IMAGE}"
           docker run --rm --user 0 \
             --volume "${node_dir}:/var/lib/keldra" \
             "${KELDRA_IMAGE}" chown -R 10001:10001 /var/lib/keldra
+
+          docker run --rm \
+            --volume "${node_dir}:/var/lib/keldra" \
+            "${KELDRA_IMAGE}" keldra init
 
           docker run --detach --name zanzibar-keldra-e2e \
             --publish 127.0.0.1:50051:50051 \
@@ -115,8 +128,7 @@ jobs:
 
           ready=0
           for _ in $(seq 1 90); do
-            if docker exec zanzibar-keldra-e2e bash -c \
-              'test -f /var/lib/keldra/data/system-bootstrap-credential.json && exec 3<>/dev/tcp/127.0.0.1/50051' 2>/dev/null
+            if curl --silent --fail --max-time 2 http://127.0.0.1:50051/ready
             then
               ready=1
               break
@@ -156,14 +168,15 @@ jobs:
           } >>"${GITHUB_ENV}"
 
       - name: Run Keldra backend tests
+        if: ${{ inputs.keldra_image != '' }}
         run: >-
           cargo test --test keldra_backend --test exact_path_backend --
           --ignored --nocapture --test-threads=1
 
       - name: Dump Keldra logs
-        if: always()
+        if: ${{ always() && inputs.keldra_image != '' }}
         run: docker logs zanzibar-keldra-e2e || true
 
       - name: Stop Keldra
-        if: always()
+        if: ${{ always() && inputs.keldra_image != '' }}
         run: docker rm --force zanzibar-keldra-e2e || true

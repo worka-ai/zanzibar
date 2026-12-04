@@ -145,7 +145,7 @@ fn selector_and_traversal_schema() -> Schema {
 
 async fn engine() -> (KeldraRebacEngine, StorageTenantId) {
     let endpoint = std::env::var("KELDRA_E2E_GRPC")
-        .expect("KELDRA_E2E_GRPC must point to a Keldra 0.26.0 public endpoint");
+        .expect("KELDRA_E2E_GRPC must point to a Keldra 0.27 public endpoint");
     let storage_tenant =
         StorageTenantId(std::env::var("KELDRA_E2E_TENANT").expect("KELDRA_E2E_TENANT must be set"));
     let client_secret_file =

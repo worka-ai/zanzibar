@@ -6,6 +6,22 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_DB: worka_test
+          POSTGRES_USER: worka
+          POSTGRES_PASSWORD: worka-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U worka -d worka_test"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      WORKA_TEST_POSTGRES_URL: postgres://worka:worka-test-only@127.0.0.1:5432/worka_test
     steps:
       - uses: actions/checkout@v4
 
