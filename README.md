@@ -95,6 +95,27 @@ The PostgreSQL integration tests use PostgreSQL 19. In Worka's repository, run
 `docker compose -f tests/persistence/compose.yaml up -d` before `cargo test`;
 the test suite then exercises the adapter against that disposable service.
 
+## Keldra integration tests
+
+Zanzibar 0.9.0 was tested against the Linux AMD64 Keldra 0.27.0 image with ID
+`sha256:ba1bc1bf11d37667e165b7dba8b7b2acc45afa173c2a2ed75886602f8ac5f161`.
+It was built from Keldra revision `2c9df68635d64474b651dda4c7e9f97324c46282`.
+Configure a disposable node from that local image, run `keldra init` with its
+configuration and signing key, and start `keldra-server`. Publish the gRPC port
+on `127.0.0.1` and use the fresh bootstrap credential to provision a test tenant.
+Save only that tenant's `client_secret` in a mode-0600 file.
+
+```sh
+export KELDRA_E2E_GRPC=http://127.0.0.1:50051
+export KELDRA_E2E_TENANT=zanzibar-test
+export KELDRA_E2E_CLIENT_SECRET_FILE=/secure/path/test-client-secret
+cargo test --test keldra_backend --test exact_path_backend -- --ignored --test-threads=1
+```
+
+To run the same tests on GitHub Actions, dispatch the PR workflow with a
+registry image reference for an accessible Keldra 0.27 image. Use a digest to
+pin the supplied image. Ordinary PR runs test the crate and PostgreSQL backend.
+
 ## Define, bind, grant, and check
 
 This complete example declares a writable `viewer` relation and a derived

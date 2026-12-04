@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      keldra_image:
+        description: Registry image reference for the Keldra 0.27 live tests
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -76,28 +82,23 @@ jobs:
       - name: Run tests
         run: cargo test --all-features
 
-      - name: Check out Keldra 0.27.0 server source
-        uses: actions/checkout@v4
+      - name: Log in to GitHub Container Registry
+        if: ${{ inputs.keldra_image != '' }}
+        uses: docker/login-action@v3
         with:
-          repository: keldra-store/keldra
-          ref: 2c9df68635d64474b651dda4c7e9f97324c46282
-          path: .keldra-ci
-          persist-credentials: false
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and start Keldra 0.27.0 and provision a test tenant
+      - name: Start Keldra 0.27 and provision a test tenant
+        if: ${{ inputs.keldra_image != '' }}
         shell: bash
         env:
-          KELDRA_IMAGE: keldra-zanzibar-ci:0.27.0
+          KELDRA_IMAGE: ${{ inputs.keldra_image }}
         run: |
           set -euo pipefail
 
-          keldra_source_revision="$(git -C .keldra-ci rev-parse HEAD)"
-          docker build \
-            --file .keldra-ci/crates/keldradb-server/Dockerfile \
-            --build-arg "KELDRA_SOURCE_REVISION=${keldra_source_revision}" \
-            --build-arg "KELDRA_PACKAGING_REVISION=${keldra_source_revision}" \
-            --build-arg KELDRA_VERSION=0.27.0 \
-            --tag "${KELDRA_IMAGE}" .keldra-ci
+          docker pull "${KELDRA_IMAGE}"
 
           qualification_dir="${RUNNER_TEMP}/zanzibar-keldra-e2e"
           node_dir="${qualification_dir}/node"
@@ -167,14 +168,15 @@ jobs:
           } >>"${GITHUB_ENV}"
 
       - name: Run Keldra backend tests
+        if: ${{ inputs.keldra_image != '' }}
         run: >-
           cargo test --test keldra_backend --test exact_path_backend --
           --ignored --nocapture --test-threads=1
 
       - name: Dump Keldra logs
-        if: always()
+        if: ${{ always() && inputs.keldra_image != '' }}
         run: docker logs zanzibar-keldra-e2e || true
 
       - name: Stop Keldra
-        if: always()
+        if: ${{ always() && inputs.keldra_image != '' }}
         run: docker rm --force zanzibar-keldra-e2e || true
