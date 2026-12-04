@@ -8,7 +8,7 @@ action on this object?**
 and permission checks. It suits applications whose access rules grow beyond a
 role column: shared documents, nested teams, delegated administration, tenant
 resources, public objects, and other relationship-based policies. The same
-`RebacEngine` API has a Keldra 0.26.0 backend and an optional PostgreSQL
+`RebacEngine` API has a Keldra 0.27 backend and an optional PostgreSQL
 backend.
 
 With Keldra, Keldra remains the durable authority and evaluates permissions
@@ -41,8 +41,9 @@ cargo add tokio --features macros,rt-multi-thread
 cargo add serde_json
 ```
 
-The adapter targets Keldra 0.26.0. Start Keldra and provision a tenant owner by
-following Keldra's [five-minute setup](https://github.com/keldra-store/keldra#run-a-local-node).
+The adapter uses the Keldra 0.27.1 SDK with Keldra 0.27 servers. Start Keldra and
+provision a tenant owner by following Keldra's
+[five-minute setup](https://github.com/keldra-store/keldra#run-a-local-node).
 Configure the endpoint, the exact tenant name and the file containing the
 provisioned tenant credential JSON:
 
@@ -267,7 +268,7 @@ check, so schema changes cannot silently overwrite a concurrent update.
 
 ## Consistency, batching, and retries
 
-Keldra 0.26 returns no reusable authorization revision. The adapter returns
+Keldra 0.27 returns no reusable authorization revision. The adapter returns
 `None` for authorization revisions and accepts `Consistency::Latest` for
 reads and permission checks. It rejects `Consistency::AtLeast` and
 `Consistency::Exact`. Schema reference revisions and binding generations keep

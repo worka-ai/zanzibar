@@ -125,7 +125,7 @@ impl IdentityCodec for ObjectId {
     }
 }
 
-/// Connection credentials for one Keldra 0.26 tenant.
+/// Connection credentials for one Keldra 0.27 tenant.
 #[derive(Clone)]
 pub struct KeldraRebacConfig {
     pub endpoint: String,
@@ -421,12 +421,12 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         self.validate_scope(&scope)?;
         if operation_id.is_some() {
             return Err(RebacError::InvalidMutation(
-                "Keldra 0.26 does not support tuple mutation replay IDs".into(),
+                "Keldra 0.27 does not support tuple mutation replay IDs".into(),
             ));
         }
         if expected_revision.is_some() {
             return Err(RebacError::InvalidMutation(
-                "Keldra 0.26 does not support tuple mutation authorization revision conditions"
+                "Keldra 0.27 does not support tuple mutation authorization revision conditions"
                     .into(),
             ));
         }
@@ -469,7 +469,7 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         require_latest(request.consistency)?;
         if request.page_token.is_some() {
             return Err(RebacError::InvalidReadRequest(
-                "Keldra 0.26 tuple pagination requires an explicit transaction".into(),
+                "Keldra 0.27 tuple pagination requires an explicit transaction".into(),
             ));
         }
         if request.page_size > MAX_PAGE_SIZE {
@@ -495,7 +495,7 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
             .into_inner();
         if !response.next_page_token.is_empty() {
             return Err(RebacError::InvalidReadRequest(
-                "the matching tuples exceed one page; Keldra 0.26 pagination requires an explicit transaction".into(),
+                "the matching tuples exceed one page; Keldra 0.27 pagination requires an explicit transaction".into(),
             ));
         }
         let tuples = response
@@ -823,7 +823,7 @@ fn require_latest(consistency: Consistency) -> Result<(), RebacError> {
     match consistency {
         Consistency::Latest => Ok(()),
         Consistency::AtLeast(_) | Consistency::Exact(_) => Err(RebacError::RevisionUnavailable(
-            "Keldra 0.26 does not provide reusable authorization revisions".into(),
+            "Keldra 0.27 does not provide reusable authorization revisions".into(),
         )),
     }
 }
