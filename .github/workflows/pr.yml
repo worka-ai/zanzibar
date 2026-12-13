@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       keldra_image:
-        description: Registry image reference for the Keldra 0.27 live tests
+        description: Registry image reference for the Keldra RC6 live tests
         required: true
         type: string
 
@@ -90,7 +90,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Start Keldra 0.27 and provision a test tenant
+      - name: Start Keldra RC6 and provision a test tenant
         if: ${{ inputs.keldra_image != '' }}
         shell: bash
         env:
@@ -100,6 +100,7 @@ jobs:
 
           docker pull "${KELDRA_IMAGE}"
 
+          umask 077
           qualification_dir="${RUNNER_TEMP}/zanzibar-keldra-e2e"
           node_dir="${qualification_dir}/node"
           mkdir -p "${node_dir}/data"
@@ -117,10 +118,7 @@ jobs:
             --volume "${node_dir}:/var/lib/keldra" \
             "${KELDRA_IMAGE}" chown -R 10001:10001 /var/lib/keldra
 
-          docker run --rm \
-            --volume "${node_dir}:/var/lib/keldra" \
-            "${KELDRA_IMAGE}" keldra init
-
+          # RC6 initializes the store and emits the bootstrap credential on first start.
           docker run --detach --name zanzibar-keldra-e2e \
             --publish 127.0.0.1:50051:50051 \
             --volume "${node_dir}:/var/lib/keldra" \

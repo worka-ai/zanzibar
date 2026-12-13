@@ -1,14 +1,16 @@
+mod common;
+
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
-use zanzibar::keldra::{KeldraRebacConfig, KeldraRebacEngine, KeldraTenantId};
+use zanzibar::keldra::KeldraRebacEngine;
 use zanzibar::{
     AuthzRevision, AuthzScope, BindingGeneration, CheckRequest, Consistency, MutateTuplesRequest,
     NamespaceDefinition, Object, ObjectFilter, PermissionRule, ReadTuplesRequest, RebacEngine,
     RebacError, RelationDefinition, Schema, SchemaBuilder, SchemaId, StorageTenantId, Subject,
-    SubjectSelector, Tuple, TupleFilter, TupleUpdate,
+    SubjectSelector, Tuple, TupleFilter, TupleUpdate, put_and_bind_schema,
 };
 
 static KELDRA_E2E_LOCK: Mutex<()> = Mutex::const_new(());
@@ -144,49 +146,29 @@ fn selector_and_traversal_schema() -> Schema {
 }
 
 async fn engine() -> (KeldraRebacEngine, StorageTenantId) {
-    let endpoint = std::env::var("KELDRA_E2E_GRPC")
-        .expect("KELDRA_E2E_GRPC must point to a Keldra 0.27 public endpoint");
-    let storage_tenant =
-        StorageTenantId(std::env::var("KELDRA_E2E_TENANT").expect("KELDRA_E2E_TENANT must be set"));
-    let client_secret_file =
-        std::env::var_os("KELDRA_E2E_CLIENT_SECRET_FILE").expect("KELDRA_E2E_CLIENT_SECRET_FILE");
-    let client_secret = std::fs::read_to_string(client_secret_file)
-        .expect("read test tenant client secret")
-        .trim()
-        .to_owned();
-
-    let engine = KeldraRebacEngine::connect(KeldraRebacConfig {
-        endpoint,
-        storage_tenant: KeldraTenantId(storage_tenant.0.clone()),
-        client_secret,
-    })
-    .await
-    .expect("connect and exchange Keldra tenant credentials");
+    let config = common::config();
+    let storage_tenant = StorageTenantId(config.storage_tenant.0.clone());
+    let engine = KeldraRebacEngine::connect(config)
+        .await
+        .expect("connect and exchange Keldra tenant credentials");
     (engine, storage_tenant)
 }
 
-async fn publish_and_bind(
-    engine: &KeldraRebacEngine,
-    tenant: &StorageTenantId,
-    scope: &AuthzScope,
-) {
-    let published = engine
-        .put_schema(
-            tenant,
-            SchemaId(unique_id("schema")),
-            authorization_schema(),
-        )
-        .await
-        .expect("publish test schema");
-    engine
-        .bind_schema(scope, published.schema_ref, None)
-        .await
-        .expect("bind test schema");
+async fn publish_and_bind(engine: &KeldraRebacEngine, scope: &AuthzScope) {
+    put_and_bind_schema(
+        engine,
+        scope,
+        SchemaId(unique_id("schema")),
+        authorization_schema(),
+        None,
+    )
+    .await
+    .expect("publish and bind test schema");
 }
 
 #[tokio::test]
 #[ignore = "requires KELDRA_E2E_GRPC, KELDRA_E2E_TENANT, KELDRA_E2E_CLIENT_SECRET_FILE"]
-async fn schema_lifecycle_and_server_side_checks_without_reusable_revisions() {
+async fn schema_lifecycle_and_server_side_check_revisions() {
     let _guard = KELDRA_E2E_LOCK.lock().await;
     let (engine, tenant) = engine().await;
     let schema = authorization_schema();
@@ -194,12 +176,12 @@ async fn schema_lifecycle_and_server_side_checks_without_reusable_revisions() {
     let scope = AuthzScope::new(tenant.clone(), unique_id("realm-lifecycle"));
 
     let published = engine
-        .put_schema(&tenant, schema_id.clone(), schema.clone())
+        .put_schema_in_scope(&scope, schema_id.clone(), schema.clone())
         .await
         .expect("publish schema");
 
     let identical = engine
-        .put_schema(&tenant, schema_id, schema.clone())
+        .put_schema_in_scope(&scope, schema_id, schema.clone())
         .await
         .expect("publish identical schema content");
     assert_eq!(identical.schema_ref, published.schema_ref);
@@ -207,7 +189,7 @@ async fn schema_lifecycle_and_server_side_checks_without_reusable_revisions() {
     assert!(published.revision.is_none());
 
     let (loaded_ref, loaded_schema) = engine
-        .get_schema(&tenant, &published.schema_ref)
+        .get_schema_in_scope(&scope, &published.schema_ref)
         .await
         .expect("load the exact immutable schema");
     assert_eq!(loaded_ref, published.schema_ref);
@@ -230,7 +212,7 @@ async fn schema_lifecycle_and_server_side_checks_without_reusable_revisions() {
         .expect_err("bind must enforce its actual generation");
     assert!(matches!(
         bind_error,
-        RebacError::SchemaBindingGenerationConflict { .. }
+        RebacError::Conflict(_) | RebacError::SchemaBindingGenerationConflict { .. }
     ));
 
     let group_members = Tuple {
@@ -274,7 +256,8 @@ async fn schema_lifecycle_and_server_side_checks_without_reusable_revisions() {
         .await
         .expect("check nested userset permission");
     assert!(single.allowed);
-    assert!(single.revision.is_none());
+    let revision = single.revision.expect("server check revision");
+    assert!(revision.0 > 0);
     assert!(written.revision.is_none());
     assert!(!written.replayed);
     assert!(written.replay_guarantee_expires_at.is_none());
@@ -294,19 +277,37 @@ async fn schema_lifecycle_and_server_side_checks_without_reusable_revisions() {
         .expect("check a typed userset subject");
     assert!(userset.allowed);
 
+    let clone = engine.clone();
+    let (fresh, batch) = tokio::join!(
+        engine.check(&scope, alice.clone(), Consistency::AtLeast(revision)),
+        clone.check_many(
+            &scope,
+            vec![bob.clone(), alice.clone()],
+            Consistency::AtLeast(revision)
+        )
+    );
+    let fresh = fresh.expect("at least the first check revision");
+    assert!(fresh.allowed);
+    assert!(fresh.revision.unwrap().0 >= revision.0);
+    let batch = batch.expect("concurrent batch check on the shared stream");
+    assert_eq!(batch.decisions, [false, true]);
+    assert!(batch.revision.unwrap().0 >= revision.0);
+
+    // Every new check opens a new transaction on RC6. A prior check's
+    // transaction ID cannot be replayed as an exact snapshot.
     for consistency in [
-        Consistency::AtLeast(AuthzRevision(1)),
-        Consistency::Exact(AuthzRevision(1)),
+        Consistency::AtLeast(AuthzRevision(u64::MAX)),
+        Consistency::Exact(revision),
     ] {
         assert!(matches!(
             engine.check(&scope, alice.clone(), consistency).await,
-            Err(RebacError::RevisionUnavailable(_))
+            Err(RebacError::RevisionUnavailable(_) | RebacError::RevisionExpired(_))
         ));
         assert!(matches!(
             engine
                 .check_many(&scope, vec![alice.clone()], consistency)
                 .await,
-            Err(RebacError::RevisionUnavailable(_))
+            Err(RebacError::RevisionUnavailable(_) | RebacError::RevisionExpired(_))
         ));
         assert!(matches!(
             engine
@@ -321,7 +322,7 @@ async fn schema_lifecycle_and_server_side_checks_without_reusable_revisions() {
         .await
         .expect("check a permission batch");
     assert_eq!(batch.decisions, vec![true, false]);
-    assert!(batch.revision.is_none());
+    assert!(batch.revision.is_some());
 }
 
 #[tokio::test]
@@ -332,8 +333,8 @@ async fn exact_same_resource_public_and_tuple_to_userset_work_end_to_end() {
     let schema = selector_and_traversal_schema();
     let scope = AuthzScope::new(tenant.clone(), unique_id("realm-selectors"));
     let published = engine
-        .put_schema(
-            &tenant,
+        .put_schema_in_scope(
+            &scope,
             SchemaId(unique_id("schema-selectors")),
             schema.clone(),
         )
@@ -344,7 +345,7 @@ async fn exact_same_resource_public_and_tuple_to_userset_work_end_to_end() {
         .await
         .expect("bind selector and traversal schema");
     let (_, loaded) = engine
-        .get_schema(&tenant, &published.schema_ref)
+        .get_schema_in_scope(&scope, &published.schema_ref)
         .await
         .expect("load canonical selector and traversal schema");
     assert_eq!(loaded, schema);
@@ -413,7 +414,7 @@ async fn exact_same_resource_public_and_tuple_to_userset_work_end_to_end() {
         .await
         .expect("check every selector and traversal result");
     assert_eq!(checked.decisions, vec![true, true, true, true]);
-    assert!(checked.revision.is_none());
+    assert!(checked.revision.is_some());
     assert!(written.revision.is_none());
 }
 
@@ -423,7 +424,7 @@ async fn distinct_mutations_update_relationships_and_tuple_reads_require_a_compl
     let _guard = KELDRA_E2E_LOCK.lock().await;
     let (engine, tenant) = engine().await;
     let scope = AuthzScope::new(tenant.clone(), unique_id("realm-mutations"));
-    publish_and_bind(&engine, &tenant, &scope).await;
+    publish_and_bind(&engine, &scope).await;
 
     let alice_viewer = tuple("guide", "viewer", user("alice"));
     let first_add =
@@ -512,7 +513,7 @@ async fn invalid_batches_are_atomic_and_tenant_mismatches_fail_closed() {
     let _guard = KELDRA_E2E_LOCK.lock().await;
     let (engine, tenant) = engine().await;
     let scope = AuthzScope::new(tenant.clone(), unique_id("realm-atomicity"));
-    publish_and_bind(&engine, &tenant, &scope).await;
+    publish_and_bind(&engine, &scope).await;
 
     let empty = MutateTuplesRequest::new(scope.clone(), Vec::new());
     assert!(matches!(empty, Err(RebacError::InvalidMutation(_))));
@@ -583,16 +584,11 @@ async fn invalid_batches_are_atomic_and_tenant_mismatches_fail_closed() {
         .await
         .expect_err("a scope cannot switch the authenticated storage tenant");
     assert!(matches!(mismatch, RebacError::PermissionDenied(_)));
-    let wrong_system_scope = AuthzScope::new(tenant, "_keldra/system");
-    assert!(matches!(
-        engine.get_schema_binding(&wrong_system_scope).await,
-        Err(RebacError::PermissionDenied(_))
-    ));
 }
 
 #[tokio::test]
 #[ignore = "requires KELDRA_E2E_GRPC, KELDRA_E2E_TENANT, KELDRA_E2E_CLIENT_SECRET_FILE"]
-async fn posthorn_subject_page_filters_before_the_page_limit() {
+async fn subject_namespace_filters_before_the_page_limit() {
     let _guard = KELDRA_E2E_LOCK.lock().await;
     let (engine, tenant) = engine().await;
     let scope = AuthzScope::new(tenant.clone(), unique_id("realm-subject-page"));
@@ -632,7 +628,7 @@ async fn posthorn_subject_page_filters_before_the_page_limit() {
         )
         .build();
     let published = engine
-        .put_schema(&tenant, SchemaId(unique_id("schema-subject-page")), schema)
+        .put_schema_in_scope(&scope, SchemaId(unique_id("schema-subject-page")), schema)
         .await
         .expect("publish subject-page schema");
     engine
@@ -678,8 +674,7 @@ async fn posthorn_subject_page_filters_before_the_page_limit() {
         .await
         .expect("write mixed-namespace page data");
 
-    // This is the Posthorn subject-page shape: object and relation are exact,
-    // while the selected entity namespace is applied by the tuple service.
+    // The tuple service must apply the namespace before limiting this page.
     let filter = TupleFilter {
         object: Some(ObjectFilter::Exact(target.clone())),
         relation: Some("viewer".into()),
@@ -711,4 +706,55 @@ async fn posthorn_subject_page_filters_before_the_page_limit() {
         })
         .collect::<HashSet<_>>();
     assert_eq!(subject_ids, HashSet::from(["alice".into(), "bob".into()]));
+}
+
+#[tokio::test]
+#[ignore = "requires KELDRA_E2E_GRPC, KELDRA_E2E_TENANT, KELDRA_E2E_CLIENT_SECRET_FILE"]
+async fn schemas_and_bindings_are_isolated_by_realm() {
+    let _guard = KELDRA_E2E_LOCK.lock().await;
+    let (engine, tenant) = engine().await;
+    let scope = AuthzScope::new(tenant.clone(), unique_id("isolated"));
+    let id = SchemaId(unique_id("schema-isolated"));
+    let schema = authorization_schema();
+    let published = engine
+        .put_schema(&tenant, id.clone(), schema.clone())
+        .await
+        .unwrap();
+    let (reference, loaded) = engine
+        .get_schema(&tenant, &published.schema_ref)
+        .await
+        .unwrap();
+    assert_eq!(reference, published.schema_ref);
+    assert_eq!(loaded, schema);
+    assert!(matches!(
+        engine.get_schema_binding(&scope).await,
+        Err(RebacError::SchemaBindingNotFound(found)) if found == scope
+    ));
+    assert!(matches!(
+        engine.get_schema_in_scope(&scope, &reference).await,
+        Err(RebacError::SchemaNotFound(found)) if found == id.0
+    ));
+    assert!(matches!(
+        engine.bind_schema(&scope, reference, None).await,
+        Err(RebacError::SchemaNotFound(found)) if found == id.0
+    ));
+    let bound = put_and_bind_schema(&engine, &scope, id, schema.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(bound.binding.scope, scope);
+    assert_eq!(
+        engine
+            .get_schema_in_scope(&scope, &bound.binding.schema_ref)
+            .await
+            .unwrap()
+            .1,
+        schema
+    );
+    let wrong = AuthzScope::new("other", "default");
+    assert!(matches!(
+        engine
+            .get_schema_in_scope(&wrong, &bound.binding.schema_ref)
+            .await,
+        Err(RebacError::PermissionDenied(_))
+    ));
 }

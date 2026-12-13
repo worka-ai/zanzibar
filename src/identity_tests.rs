@@ -18,7 +18,16 @@ fn exact_identity_uses_the_authenticated_tenant_for_its_wire_address() {
     let object = path("document", tenant, "documents", "folders/report.json");
     let wire = object_to_proto(object.clone(), tenant).unwrap();
     assert!(matches!(&wire.id, Some(Id::ExactPath(address))
-        if address.bucket == "documents" && address.path == "folders/report.json"));
+        if address.tenant.is_empty() && address.bucket == "documents" && address.path == "folders/report.json"));
+    let mut other = wire.clone();
+    let Some(Id::ExactPath(address)) = other.id.as_mut() else {
+        unreachable!()
+    };
+    address.tenant = "tenant-b".into();
+    assert!(matches!(
+        object_from_proto::<ObjectId>(other, tenant),
+        Err(RebacError::PermissionDenied(_))
+    ));
     assert_eq!(
         object_from_proto::<ObjectId>(wire.clone(), tenant).unwrap(),
         object
