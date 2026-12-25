@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keldra::v1::{
-    CreateBucketRequest, Durability, GetObjectRequest, HeadObjectRequest, ObjectAddress, PutHeader,
+    CreateBucketRequest, GetObjectRequest, HeadObjectRequest, ObjectAddress, PutHeader,
     PutIfAbsentOperation, object_chunk, object_head, put_header,
 };
 use zanzibar::exact_path as ep;
@@ -388,7 +388,6 @@ async fn caller_connection_stages_object_and_tuples_for_rollback_and_commit() {
             PutHeader {
                 address: Some(address.clone()),
                 operation: Some(put_header::Operation::PutIfAbsent(PutIfAbsentOperation {})),
-                durability: Durability::Local as i32,
                 ..Default::default()
             },
             [body.clone()],
