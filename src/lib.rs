@@ -551,7 +551,7 @@ impl<I> TypedMutateTuplesRequest<I> {
     }
 
     /// Requests replay protection on backends that support operation IDs.
-    /// The Keldra 0.27 adapter rejects this option.
+    /// The Keldra streaming adapter rejects this option.
     pub fn with_operation_id(
         mut self,
         operation_id: impl Into<String>,
@@ -617,7 +617,8 @@ pub struct MutateTuplesResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckDecision {
     pub allowed: bool,
-    /// Reusable authorization revision when the backend provides one.
+    /// Keldra reports the check transaction ID. An earlier ID generally
+    /// cannot be used for a later exact check.
     pub revision: Option<AuthzRevision>,
 }
 
@@ -625,12 +626,15 @@ pub struct CheckDecision {
 pub struct CheckManyResult {
     /// Decisions retain request order.
     pub decisions: Vec<bool>,
-    /// Reusable authorization revision when the backend provides one.
+    /// Revision shared by these checks. On Keldra this is the checking
+    /// transaction ID.
     pub revision: Option<AuthzRevision>,
 }
 
 #[async_trait]
 pub trait RebacEngine<I: Send + Sync + 'static = String>: Send + Sync {
+    /// Publish in the tenant's default realm on Keldra.
+    /// Use [`Self::put_schema_in_scope`] to publish in a named realm.
     async fn put_schema(
         &self,
         storage_tenant: &StorageTenantId,
@@ -638,11 +642,33 @@ pub trait RebacEngine<I: Send + Sync + 'static = String>: Send + Sync {
         schema: TypedSchema<I>,
     ) -> Result<PutSchemaResult, RebacError>;
 
+    /// Fetch from the tenant's default realm on Keldra.
     async fn get_schema(
         &self,
         storage_tenant: &StorageTenantId,
         schema_ref: &SchemaRef,
     ) -> Result<(SchemaRef, TypedSchema<I>), RebacError>;
+
+    /// Publish a schema where it will be bound. Backends with tenant-wide
+    /// schemas, including PostgreSQL, share the definition across realms.
+    async fn put_schema_in_scope(
+        &self,
+        scope: &AuthzScope,
+        schema_id: SchemaId,
+        schema: TypedSchema<I>,
+    ) -> Result<PutSchemaResult, RebacError> {
+        self.put_schema(&scope.storage_tenant_id, schema_id, schema)
+            .await
+    }
+
+    /// Fetch an immutable schema in its original authorization scope.
+    async fn get_schema_in_scope(
+        &self,
+        scope: &AuthzScope,
+        schema_ref: &SchemaRef,
+    ) -> Result<(SchemaRef, TypedSchema<I>), RebacError> {
+        self.get_schema(&scope.storage_tenant_id, schema_ref).await
+    }
 
     async fn bind_schema(
         &self,
@@ -708,9 +734,7 @@ pub async fn put_and_bind_schema<I: Send + Sync + 'static>(
     schema: TypedSchema<I>,
     expected_generation: Option<BindingGeneration>,
 ) -> Result<BindSchemaResult, RebacError> {
-    let published = engine
-        .put_schema(&scope.storage_tenant_id, schema_id, schema)
-        .await?;
+    let published = engine.put_schema_in_scope(scope, schema_id, schema).await?;
     engine
         .bind_schema(scope, published.schema_ref, expected_generation)
         .await

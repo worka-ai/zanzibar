@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       keldra_image:
-        description: Registry image reference for the Keldra 0.27 live tests
+        description: Registry image reference for the Keldra 0.28 live tests
         required: true
         type: string
 
@@ -90,7 +90,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Start Keldra 0.27 and provision a test tenant
+      - name: Start Keldra 0.28 and provision a test tenant
         if: ${{ inputs.keldra_image != '' }}
         shell: bash
         env:
@@ -100,6 +100,7 @@ jobs:
 
           docker pull "${KELDRA_IMAGE}"
 
+          umask 077
           qualification_dir="${RUNNER_TEMP}/zanzibar-keldra-e2e"
           node_dir="${qualification_dir}/node"
           mkdir -p "${node_dir}/data"
@@ -110,25 +111,25 @@ jobs:
           node_id: 1
           data_dir: data
           jwt_signing_key_file: jwt-signing-key
-          cluster_id: zanzibar-ci
+          peer:
+            advertise_address: "http://127.0.0.1:50051"
           YAML
 
           docker run --rm --user 0 \
             --volume "${node_dir}:/var/lib/keldra" \
             "${KELDRA_IMAGE}" chown -R 10001:10001 /var/lib/keldra
 
-          docker run --rm \
-            --volume "${node_dir}:/var/lib/keldra" \
-            "${KELDRA_IMAGE}" keldra init
-
+          # The server initializes the store and emits the bootstrap credential on first start.
           docker run --detach --name zanzibar-keldra-e2e \
-            --publish 127.0.0.1:50051:50051 \
+            --publish 127.0.0.1::50051 \
             --volume "${node_dir}:/var/lib/keldra" \
             "${KELDRA_IMAGE}"
 
+          port="$(docker port zanzibar-keldra-e2e 50051/tcp | cut -d: -f2)"
+          endpoint="http://127.0.0.1:$port"
           ready=0
           for _ in $(seq 1 90); do
-            if curl --silent --fail --max-time 2 http://127.0.0.1:50051/ready
+            if curl --silent --fail --max-time 2 "$endpoint/ready"
             then
               ready=1
               break
@@ -146,23 +147,16 @@ jobs:
             exit 1
           fi
 
-          docker exec zanzibar-keldra-e2e \
-            keldra --endpoint http://127.0.0.1:50051 \
-              --credentials-file /var/lib/keldra/data/system-bootstrap-credential.json \
-              provision-tenant zanzibar-ci --output /var/lib/keldra/tenant-credentials.json
-
           secret_file="${qualification_dir}/client-secret"
-          (
-            umask 077
-            docker exec zanzibar-keldra-e2e cat /var/lib/keldra/tenant-credentials.json \
-              | jq -erj '.client_secret | select(type == "string" and length > 0)' >"${secret_file}"
-          )
-          docker exec zanzibar-keldra-e2e \
-            rm /var/lib/keldra/data/system-bootstrap-credential.json \
-               /var/lib/keldra/tenant-credentials.json
+          bootstrap="${qualification_dir}/bootstrap.json"
+          docker exec zanzibar-keldra-e2e cat /var/lib/keldra/data/system-bootstrap-credential.json >"$bootstrap"
+          KELDRA_CI_PORT="$port" KELDRA_CI_BOOTSTRAP="$bootstrap" KELDRA_CI_OUTPUT="$secret_file" \
+            cargo test --test provision_ci_tenant -- --ignored --test-threads=1
+          unlink "$bootstrap"
+          docker exec zanzibar-keldra-e2e unlink /var/lib/keldra/data/system-bootstrap-credential.json
 
           {
-            echo 'KELDRA_E2E_GRPC=http://127.0.0.1:50051'
+            printf 'KELDRA_E2E_GRPC=%s\n' "$endpoint"
             echo 'KELDRA_E2E_TENANT=zanzibar-ci'
             printf 'KELDRA_E2E_CLIENT_SECRET_FILE=%s\n' "${secret_file}"
           } >>"${GITHUB_ENV}"

@@ -180,6 +180,21 @@ async fn postgres_current_api_preserves_typed_checks_versions_replays_and_cursor
         .unwrap();
     assert_eq!(loaded_ref, published.schema_ref);
     assert_eq!(loaded_schema, schema);
+    // PostgreSQL still shares immutable schema definitions across realms of
+    // the same tenant when using the scoped methods.
+    let other = AuthzScope::new(scope.storage_tenant_id.clone(), "realm-b");
+    let scoped = engine
+        .put_schema_in_scope(&other, SchemaId::from("worka"), schema.clone())
+        .await
+        .unwrap();
+    assert_eq!(scoped, published);
+    assert_eq!(
+        engine
+            .get_schema_in_scope(&other, &scoped.schema_ref)
+            .await
+            .unwrap(),
+        (loaded_ref, loaded_schema)
+    );
 
     let doc = object("document", "doc-1");
     let parent = object("folder", "folder-1");

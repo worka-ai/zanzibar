@@ -1,10 +1,14 @@
+mod error;
+mod session;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use error::Call;
+use keldra::v1::authz_consistency::Requirement;
 use keldra::v1::object_filter::Selection;
 use keldra::v1::object_ref::Id;
 use keldra::v1::permission_rule::Rule;
@@ -13,9 +17,10 @@ use keldra::v1::subject::Kind as SubjectKind;
 use keldra::v1::subject_selector::Selector;
 use keldra::v1::tuple_mutation::Operation;
 use keldra::v1::{
-    AnyObjectSelector, AnyUsersetSelector, AuthzScope as ProtoScope, BindSchemaRequest,
-    CheckPermissionRequest, CheckPermissionsRequest, DirectRelation, GetBindingRequest,
-    GetSchemaRequest, InheritRule, MutateTuplesRequest as ProtoMutateTuplesRequest,
+    AnyObjectSelector, AnyUsersetSelector, AtLeastRevision, AuthzConsistency,
+    AuthzScope as ProtoScope, BindSchemaRequest, CheckPermissionRequest, CheckPermissionsRequest,
+    DirectRelation, ExactRevision, GetBindingRequest, GetSchemaRequest, InheritRule,
+    MutateTuplesRequest as ProtoMutateTuplesRequest,
     NamespaceDefinition as ProtoNamespaceDefinition, ObjectFilter as ProtoObjectFilter, ObjectRef,
     Permission, PermissionCheck, PermissionRule as ProtoPermissionRule, PublicSubjectSelector,
     PutSchemaRequest, ReadTuplesRequest as ProtoReadTuplesRequest,
@@ -24,14 +29,12 @@ use keldra::v1::{
     SubjectSelector as ProtoSubjectSelector, TupleFilter as ProtoTupleFilter,
     TupleMutation as ProtoTupleMutation, TupleToUsersetRule, Userset,
 };
-use tokio::sync::{Mutex, RwLock};
-use tonic::transport::Channel;
-use tonic::{Code, Status};
+use session::KeldraSession;
 
 use crate::{
-    AuthzScope, BindSchemaResult, BindingGeneration, CheckDecision, CheckManyResult, Consistency,
-    MutateTuplesResult, ObjectId, PermissionRule, PutSchemaResult, RebacEngine, RebacError,
-    SchemaBinding, SchemaId, SchemaRef, SchemaRevision, StorageTenantId,
+    AuthzRevision, AuthzScope, BindSchemaResult, BindingGeneration, CheckDecision, CheckManyResult,
+    Consistency, MutateTuplesResult, ObjectId, PermissionRule, PutSchemaResult, RebacEngine,
+    RebacError, SchemaBinding, SchemaId, SchemaRef, SchemaRevision, StorageTenantId,
     TypedCheckRequest as CheckRequest, TypedMutateTuplesRequest as MutateTuplesRequest,
     TypedNamespaceDefinition as NamespaceDefinition, TypedObject as Object,
     TypedObjectFilter as ObjectFilter, TypedReadTuplesPage as ReadTuplesPage,
@@ -40,13 +43,8 @@ use crate::{
     TypedTuple as Tuple, TypedTupleFilter as TupleFilter, TypedTupleUpdate as TupleUpdate,
 };
 
-const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(30);
-const TOKEN_EXCHANGE_ATTEMPTS: u32 = 12;
-const MAX_MUTATIONS: usize = 1_000;
+const KELDRA_DEFAULT_REALM: &str = "default";
 const MAX_CHECKS: usize = 1_000;
-const MAX_PAGE_SIZE: u32 = 1_000;
-const KELDRA_SYSTEM_TENANT: &str = "_keldra";
-const KELDRA_SYSTEM_REALM: &str = "_keldra/system";
 const KELDRA_PUBLIC_NAMESPACE: &str = "app";
 const KELDRA_PUBLIC_ID: &str = "_keldra/public";
 
@@ -107,7 +105,12 @@ impl IdentityCodec for ObjectId {
                         "exact path tenant does not match the authenticated Keldra tenant".into(),
                     ));
                 }
-                Id::ExactPath(keldra::v1::ObjectAddress { bucket, path })
+                // Keldra encodes exact paths relative to the authenticated tenant.
+                Id::ExactPath(keldra::v1::ObjectAddress {
+                    tenant: String::new(),
+                    bucket,
+                    path,
+                })
             }
         };
         Ok(id)
@@ -116,6 +119,11 @@ impl IdentityCodec for ObjectId {
     fn from_wire(id: Id, tenant: &str) -> Result<Self, RebacError> {
         Ok(match id {
             Id::OpaqueId(id) => Self::Opaque(id),
+            Id::ExactPath(address) if !address.tenant.is_empty() && address.tenant != tenant => {
+                return Err(RebacError::PermissionDenied(
+                    "Keldra returned an exact path outside the authenticated tenant".into(),
+                ));
+            }
             Id::ExactPath(address) => Self::ExactPath {
                 tenant: tenant.into(),
                 bucket: address.bucket,
@@ -125,7 +133,7 @@ impl IdentityCodec for ObjectId {
     }
 }
 
-/// Connection credentials for one Keldra 0.27 tenant.
+/// Connection credentials for one Keldra tenant.
 #[derive(Clone)]
 pub struct KeldraRebacConfig {
     pub endpoint: String,
@@ -144,107 +152,6 @@ impl fmt::Debug for KeldraRebacConfig {
     }
 }
 
-#[derive(Clone)]
-struct SessionToken {
-    value: String,
-    refresh_at: Instant,
-}
-
-struct KeldraSession {
-    config: KeldraRebacConfig,
-    channel: Channel,
-    token: RwLock<Option<SessionToken>>,
-    refresh: Mutex<()>,
-}
-
-impl fmt::Debug for KeldraSession {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("KeldraSession")
-            .field("config", &self.config)
-            .field("channel", &"<channel>")
-            .finish()
-    }
-}
-
-impl KeldraSession {
-    async fn connect(config: KeldraRebacConfig) -> Result<Arc<Self>, RebacError> {
-        validate_config(&config)?;
-        let channel = keldra::connect_channel(&config.endpoint)
-            .await
-            .map_err(|error| RebacError::Keldra(format!("failed to connect to Keldra: {error}")))?;
-        let session = Arc::new(Self {
-            config,
-            channel,
-            token: RwLock::new(None),
-            refresh: Mutex::new(()),
-        });
-        session.access_token().await?;
-        Ok(session)
-    }
-
-    async fn client(&self) -> Result<keldra::RawAuthzClient, RebacError> {
-        let token = self.access_token().await?;
-        keldra::authz_client(self.channel.clone(), &token)
-            .map_err(|error| RebacError::Internal(format!("invalid Keldra access token: {error}")))
-    }
-
-    async fn access_token(&self) -> Result<String, RebacError> {
-        if let Some(token) = self.current_token().await {
-            return Ok(token);
-        }
-
-        let _refresh = self.refresh.lock().await;
-        if let Some(token) = self.current_token().await {
-            return Ok(token);
-        }
-
-        let mut attempt = 0;
-        let response = loop {
-            match keldra::exchange_client_credentials(
-                self.channel.clone(),
-                self.config.client_secret.clone(),
-            )
-            .await
-            {
-                Ok(response) => break response,
-                Err(status)
-                    if attempt + 1 < TOKEN_EXCHANGE_ATTEMPTS
-                        && matches!(status.code(), Code::ResourceExhausted | Code::Unavailable) =>
-                {
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(125 * u64::from(attempt))).await;
-                }
-                Err(status) => return Err(map_status(status)),
-            }
-        };
-        if response.access_token.trim().is_empty() || response.expires_in_seconds == 0 {
-            return Err(RebacError::Internal(
-                "Keldra credential exchange returned an empty or expired token".into(),
-            ));
-        }
-        require_token_tenant(&response.access_token, &self.config.storage_tenant)?;
-        let lifetime = Duration::from_secs(response.expires_in_seconds);
-        let margin = TOKEN_REFRESH_MARGIN.min(lifetime / 4);
-        let token = SessionToken {
-            value: response.access_token,
-            refresh_at: Instant::now() + lifetime.saturating_sub(margin),
-        };
-        let value = token.value.clone();
-        *self.token.write().await = Some(token);
-        Ok(value)
-    }
-
-    async fn current_token(&self) -> Option<String> {
-        self.token
-            .read()
-            .await
-            .as_ref()
-            .filter(|token| Instant::now() < token.refresh_at)
-            .map(|token| token.value.clone())
-    }
-}
-
 /// A thin authenticated adapter over Keldra's authoritative authorization API.
 #[derive(Clone)]
 pub struct TypedKeldraRebacEngine<I> {
@@ -259,7 +166,7 @@ impl<I> fmt::Debug for TypedKeldraRebacEngine<I> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("KeldraRebacEngine")
-            .field("session", &self.session)
+            .field("storage_tenant", &self.session.tenant())
             .finish()
     }
 }
@@ -272,26 +179,102 @@ impl<I> TypedKeldraRebacEngine<I> {
         })
     }
 
-    fn validate_storage_tenant(&self, storage_tenant: &StorageTenantId) -> Result<(), RebacError> {
-        if storage_tenant.0 != self.session.config.storage_tenant.0 {
-            return Err(RebacError::PermissionDenied(
-                "authorization tenant does not match the authenticated Keldra tenant".into(),
+    /// Use the application's existing authenticated Keldra stream.
+    ///
+    /// The SDK does not expose the stream's tenant. Pass the tenant verified
+    /// when authenticating this connection. The engine checks all requested
+    /// scopes and exact paths against that tenant. It clones the stream handle,
+    /// never reconnects, and leaves credential refresh to the application.
+    ///
+    /// Ordinary operations still run independently of any open transaction.
+    /// Use [`stage_tuples`] to stage a mutation in a caller-owned transaction.
+    pub fn from_connection(
+        connection: &keldra::Connection,
+        authenticated_tenant: StorageTenantId,
+    ) -> Result<Self, RebacError> {
+        if authenticated_tenant.0.trim().is_empty() {
+            return Err(RebacError::Keldra(
+                "Keldra storage tenant cannot be empty".into(),
             ));
         }
-        Ok(())
+        Ok(Self {
+            session: Arc::new(KeldraSession::Shared {
+                connection: connection.clone(),
+                tenant: authenticated_tenant,
+            }),
+            identity: std::marker::PhantomData,
+        })
     }
 
     fn validate_scope(&self, scope: &AuthzScope) -> Result<(), RebacError> {
-        self.validate_storage_tenant(&scope.storage_tenant_id)?;
-        if scope.authz_realm_id.0 == KELDRA_SYSTEM_REALM
-            && scope.storage_tenant_id.0 != KELDRA_SYSTEM_TENANT
-        {
-            return Err(RebacError::PermissionDenied(
-                "the Keldra system realm belongs to the system tenant".into(),
-            ));
-        }
-        Ok(())
+        validate_scope(scope, self.session.tenant())
     }
+}
+
+fn validate_scope(scope: &AuthzScope, tenant: &str) -> Result<(), RebacError> {
+    if tenant.is_empty() || scope.storage_tenant_id.0 != tenant {
+        return Err(RebacError::PermissionDenied(
+            "authorization tenant does not match the authenticated Keldra tenant".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stage a typed tuple batch in the application's existing Keldra transaction.
+///
+/// Pass the same authenticated connection that started the transaction (or a
+/// clone of it), and the storage tenant established when opening that stream.
+/// The SDK does not expose the authenticated tenant on a `Connection`.
+///
+/// Success means staged. The caller must commit or roll back on that stream.
+/// This operation does not recheck a prior permission decision at commit.
+/// Replay IDs and expected authorization revisions are rejected before sending.
+pub async fn stage_tuples<I: IdentityCodec>(
+    connection: &keldra::Connection,
+    authenticated_tenant: &StorageTenantId,
+    transaction_id: u64,
+    request: MutateTuplesRequest<I>,
+) -> Result<(), RebacError> {
+    if transaction_id == 0 {
+        return Err(RebacError::InvalidMutation(
+            "staging tuples requires a nonzero Keldra transaction ID".into(),
+        ));
+    }
+    let (scope, request) =
+        mutation_request(request, &authenticated_tenant.0, Some(transaction_id))?;
+    connection
+        .mutate_tuples(request)
+        .await
+        .map_err(|status| Call::Stage(&scope).error(status))?;
+    Ok(())
+}
+
+fn mutation_request<I: IdentityCodec>(
+    request: MutateTuplesRequest<I>,
+    tenant: &str,
+    transaction_id: Option<u64>,
+) -> Result<(AuthzScope, ProtoMutateTuplesRequest), RebacError> {
+    let (scope, operation_id, expected_revision, updates) = request.into_parts_with_operation_id();
+    validate_scope(&scope, tenant)?;
+    if operation_id.is_some() {
+        return Err(RebacError::InvalidMutation(
+            "Keldra does not support tuple mutation replay IDs".into(),
+        ));
+    }
+    if expected_revision.is_some() {
+        return Err(RebacError::InvalidMutation(
+            "Keldra does not support tuple mutation authorization revision conditions".into(),
+        ));
+    }
+    let request = ProtoMutateTuplesRequest {
+        scope: Some(scope_to_proto(&scope)),
+        mutations: updates
+            .into_iter()
+            .map(|update| tuple_update_to_proto(update, tenant))
+            .collect::<Result<Vec<_>, _>>()?,
+        transaction_id,
+    };
+    Ok((scope, request))
 }
 
 #[async_trait]
@@ -302,19 +285,32 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         schema_id: SchemaId,
         schema: Schema<I>,
     ) -> Result<PutSchemaResult, RebacError> {
-        self.validate_storage_tenant(storage_tenant)?;
-        let namespaces = schema_to_proto(&schema, &storage_tenant.0)?;
+        self.put_schema_in_scope(
+            &AuthzScope::new(storage_tenant.clone(), KELDRA_DEFAULT_REALM),
+            schema_id,
+            schema,
+        )
+        .await
+    }
+
+    async fn put_schema_in_scope(
+        &self,
+        scope: &AuthzScope,
+        schema_id: SchemaId,
+        schema: Schema<I>,
+    ) -> Result<PutSchemaResult, RebacError> {
+        self.validate_scope(scope)?;
+        let request = PutSchemaRequest {
+            schema_id: schema_id.0.clone(),
+            namespaces: schema_to_proto(&schema, &scope.storage_tenant_id.0)?,
+            scope: Some(scope_to_proto(scope)),
+        };
         let response = self
             .session
-            .client()
-            .await?
-            .put_schema(PutSchemaRequest {
-                schema_id: schema_id.0.clone(),
-                namespaces,
+            .call(Call::Schema(&schema_id), async |client| {
+                client.put_schema(request).await
             })
-            .await
-            .map_err(|status| map_schema_status(status, &schema_id))?
-            .into_inner();
+            .await?;
         let schema_ref = response
             .schema_ref
             .ok_or_else(|| {
@@ -332,17 +328,29 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         storage_tenant: &StorageTenantId,
         schema_ref: &SchemaRef,
     ) -> Result<(SchemaRef, Schema<I>), RebacError> {
-        self.validate_storage_tenant(storage_tenant)?;
+        self.get_schema_in_scope(
+            &AuthzScope::new(storage_tenant.clone(), KELDRA_DEFAULT_REALM),
+            schema_ref,
+        )
+        .await
+    }
+
+    async fn get_schema_in_scope(
+        &self,
+        scope: &AuthzScope,
+        schema_ref: &SchemaRef,
+    ) -> Result<(SchemaRef, Schema<I>), RebacError> {
+        self.validate_scope(scope)?;
+        let request = GetSchemaRequest {
+            schema_ref: Some(schema_ref_to_proto(schema_ref)),
+            scope: Some(scope_to_proto(scope)),
+        };
         let response = self
             .session
-            .client()
-            .await?
-            .get_schema(GetSchemaRequest {
-                schema_ref: Some(schema_ref_to_proto(schema_ref)),
+            .call(Call::Schema(&schema_ref.schema_id), async |client| {
+                client.get_schema(request).await
             })
-            .await
-            .map_err(|status| map_schema_status(status, &schema_ref.schema_id))?
-            .into_inner();
+            .await?;
         let response_ref = response
             .schema_ref
             .ok_or_else(|| {
@@ -351,7 +359,7 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
             .and_then(schema_ref_from_proto)?;
         Ok((
             response_ref,
-            schema_from_proto(response.namespaces, &storage_tenant.0)?,
+            schema_from_proto(response.namespaces, &scope.storage_tenant_id.0)?,
         ))
     }
 
@@ -362,24 +370,22 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         expected_generation: Option<BindingGeneration>,
     ) -> Result<BindSchemaResult, RebacError> {
         self.validate_scope(scope)?;
+        let request = BindSchemaRequest {
+            scope: Some(scope_to_proto(scope)),
+            schema_ref: Some(schema_ref_to_proto(&schema_ref)),
+            expected_binding_generation: expected_generation.map(|value| value.0),
+        };
         let response = self
             .session
-            .client()
-            .await?
-            .bind_schema(BindSchemaRequest {
-                scope: Some(scope_to_proto(scope)),
-                schema_ref: Some(schema_ref_to_proto(&schema_ref)),
-                expected_binding_generation: expected_generation.map(|value| value.0),
-            })
-            .await
-            .map_err(|status| {
-                map_binding_status(status, &schema_ref.schema_id, expected_generation)
-            })?
-            .into_inner();
+            .call(
+                Call::Bind(&schema_ref.schema_id, expected_generation),
+                async |client| client.bind_schema(request).await,
+            )
+            .await?;
         let binding = response
             .binding
             .ok_or_else(|| RebacError::Internal("Keldra bind response omitted its binding".into()))
-            .and_then(|binding| binding_from_proto(binding, &scope.storage_tenant_id.0))?;
+            .and_then(|binding| binding_from_proto(binding, scope))?;
         Ok(BindSchemaResult {
             binding,
             revision: None,
@@ -388,72 +394,33 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
 
     async fn get_schema_binding(&self, scope: &AuthzScope) -> Result<SchemaBinding, RebacError> {
         self.validate_scope(scope)?;
+        let request = GetBindingRequest {
+            scope: Some(scope_to_proto(scope)),
+        };
         let response = self
             .session
-            .client()
-            .await?
-            .get_binding(GetBindingRequest {
-                scope: Some(scope_to_proto(scope)),
+            .call(Call::Binding(scope), async |client| {
+                client.get_binding(request).await
             })
-            .await
-            .map_err(|status| {
-                if status.code() == Code::NotFound {
-                    RebacError::SchemaBindingNotFound(scope.clone())
-                } else {
-                    map_status(status)
-                }
-            })?
-            .into_inner();
+            .await?;
         response
             .binding
             .ok_or_else(|| {
                 RebacError::Internal("Keldra binding response omitted its binding".into())
             })
-            .and_then(|binding| binding_from_proto(binding, &scope.storage_tenant_id.0))
+            .and_then(|binding| binding_from_proto(binding, scope))
     }
 
     async fn mutate_tuples(
         &self,
         request: MutateTuplesRequest<I>,
     ) -> Result<MutateTuplesResult, RebacError> {
-        let (scope, operation_id, expected_revision, updates) =
-            request.into_parts_with_operation_id();
-        self.validate_scope(&scope)?;
-        if operation_id.is_some() {
-            return Err(RebacError::InvalidMutation(
-                "Keldra 0.27 does not support tuple mutation replay IDs".into(),
-            ));
-        }
-        if expected_revision.is_some() {
-            return Err(RebacError::InvalidMutation(
-                "Keldra 0.27 does not support tuple mutation authorization revision conditions"
-                    .into(),
-            ));
-        }
-        if updates.is_empty() {
-            return Err(RebacError::InvalidMutation(
-                "tuple mutation batch must not be empty".into(),
-            ));
-        }
-        if updates.len() > MAX_MUTATIONS {
-            return Err(RebacError::ResourceExhausted(format!(
-                "tuple mutation batch exceeds the {MAX_MUTATIONS} item limit"
-            )));
-        }
-        let mutations = updates
-            .into_iter()
-            .map(|update| tuple_update_to_proto(update, &scope.storage_tenant_id.0))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (scope, request) = mutation_request(request, self.session.tenant(), None)?;
         self.session
-            .client()
-            .await?
-            .mutate_tuples(ProtoMutateTuplesRequest {
-                scope: Some(scope_to_proto(&scope)),
-                mutations,
-                transaction_id: None,
+            .call(Call::Mutate(&scope), async |client| {
+                client.mutate_tuples(request).await
             })
-            .await
-            .map_err(|status| map_mutation_status(status, &scope))?;
+            .await?;
         Ok(MutateTuplesResult {
             revision: None,
             replayed: false,
@@ -469,33 +436,33 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         require_latest(request.consistency)?;
         if request.page_token.is_some() {
             return Err(RebacError::InvalidReadRequest(
-                "Keldra 0.27 tuple pagination requires an explicit transaction".into(),
+                "Keldra tuple pagination requires an explicit transaction".into(),
             ));
         }
-        if request.page_size > MAX_PAGE_SIZE {
+        if request.page_size > crate::MAX_READ_PAGE_SIZE {
             return Err(RebacError::ResourceExhausted(format!(
-                "tuple page size exceeds the {MAX_PAGE_SIZE} item limit"
+                "tuple page size exceeds the {} item limit",
+                crate::MAX_READ_PAGE_SIZE
             )));
         }
         let tenant = &request.scope.storage_tenant_id.0;
         let filter = tuple_filter_to_proto(request.filter, tenant)?;
+        let read = ProtoReadTuplesRequest {
+            scope: Some(scope_to_proto(&request.scope)),
+            filter: Some(filter),
+            page_size: request.page_size,
+            page_token: String::new(),
+            transaction_id: None,
+        };
         let response = self
             .session
-            .client()
-            .await?
-            .read_tuples(ProtoReadTuplesRequest {
-                scope: Some(scope_to_proto(&request.scope)),
-                filter: Some(filter),
-                page_size: request.page_size,
-                page_token: String::new(),
-                transaction_id: None,
+            .call(Call::Read(&request.scope), async |client| {
+                client.read_tuples(read).await
             })
-            .await
-            .map_err(|status| map_read_status(status, &request.scope))?
-            .into_inner();
+            .await?;
         if !response.next_page_token.is_empty() {
             return Err(RebacError::InvalidReadRequest(
-                "the matching tuples exceed one page; Keldra 0.27 pagination requires an explicit transaction".into(),
+                "the matching tuples exceed one page; Keldra pagination requires an explicit transaction".into(),
             ));
         }
         let tuples = response
@@ -517,23 +484,20 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         consistency: Consistency,
     ) -> Result<CheckDecision, RebacError> {
         self.validate_scope(scope)?;
-        require_latest(consistency)?;
-        let check = check_to_proto(request, &scope.storage_tenant_id.0)?;
+        let request = CheckPermissionRequest {
+            scope: Some(scope_to_proto(scope)),
+            check: Some(check_to_proto(request, &scope.storage_tenant_id.0)?),
+            consistency: consistency_to_proto(consistency),
+        };
         let response = self
             .session
-            .client()
-            .await?
-            .check_permission(CheckPermissionRequest {
-                scope: Some(scope_to_proto(scope)),
-                check: Some(check),
-                consistency: None,
+            .call(Call::Check(scope, consistency), async |client| {
+                client.check_permission(request).await
             })
-            .await
-            .map_err(|status| map_check_status(status, scope))?
-            .into_inner();
+            .await?;
         Ok(CheckDecision {
             allowed: response.allowed,
-            revision: None,
+            revision: Some(check_revision(response.revision, consistency)?),
         })
     }
 
@@ -544,7 +508,6 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         consistency: Consistency,
     ) -> Result<CheckManyResult, RebacError> {
         self.validate_scope(scope)?;
-        require_latest(consistency)?;
         if requests.is_empty() {
             return Err(RebacError::InvalidTuple(
                 "permission check batch must not be empty".into(),
@@ -560,18 +523,17 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
             .into_iter()
             .map(|request| check_to_proto(request, &scope.storage_tenant_id.0))
             .collect::<Result<Vec<_>, _>>()?;
+        let request = CheckPermissionsRequest {
+            scope: Some(scope_to_proto(scope)),
+            checks,
+            consistency: consistency_to_proto(consistency),
+        };
         let response = self
             .session
-            .client()
-            .await?
-            .check_permissions(CheckPermissionsRequest {
-                scope: Some(scope_to_proto(scope)),
-                checks,
-                consistency: None,
+            .call(Call::Check(scope, consistency), async |client| {
+                client.check_permissions(request).await
             })
-            .await
-            .map_err(|status| map_check_status(status, scope))?
-            .into_inner();
+            .await?;
         if response.results.len() != expected_results {
             return Err(RebacError::Internal(format!(
                 "Keldra returned {} permission results for {expected_results} checks",
@@ -584,7 +546,7 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
                 .into_iter()
                 .map(|result| result.allowed)
                 .collect(),
-            revision: None,
+            revision: Some(check_revision(response.revision, consistency)?),
         })
     }
 }
@@ -605,8 +567,8 @@ fn require_token_tenant(token: &str, tenant: &KeldraTenantId) -> Result<(), Reba
         return Err(invalid_token());
     };
 
-    // The authenticated exchange returns the JWT. Keldra validates the token
-    // on each request; here we bind the returned credential to the configured tenant.
+    // The SDK authenticates the stream. Bind its token to the configured
+    // tenant before opening that stream.
     let bytes = URL_SAFE_NO_PAD
         .decode(payload)
         .map_err(|_| invalid_token())?;
@@ -634,12 +596,9 @@ fn validate_config(config: &KeldraRebacConfig) -> Result<(), RebacError> {
 
 fn scope_to_proto(scope: &AuthzScope) -> ProtoScope {
     ProtoScope {
+        tenant: String::new(),
         realm: scope.authz_realm_id.0.clone(),
     }
-}
-
-fn scope_from_proto(scope: ProtoScope, tenant: &str) -> AuthzScope {
-    AuthzScope::new(tenant, scope.realm)
 }
 
 fn schema_ref_to_proto(schema_ref: &SchemaRef) -> ProtoSchemaRef {
@@ -669,16 +628,23 @@ fn schema_ref_from_proto(schema_ref: ProtoSchemaRef) -> Result<SchemaRef, RebacE
 
 fn binding_from_proto(
     binding: ProtoSchemaBinding,
-    tenant: &str,
+    expected: &AuthzScope,
 ) -> Result<SchemaBinding, RebacError> {
     let scope = binding
         .scope
         .ok_or_else(|| RebacError::Internal("Keldra binding omitted its scope".into()))?;
+    if (!scope.tenant.is_empty() && scope.tenant != expected.storage_tenant_id.0)
+        || scope.realm != expected.authz_realm_id.0
+    {
+        return Err(RebacError::PermissionDenied(
+            "Keldra returned a binding outside the requested scope".into(),
+        ));
+    }
     let schema_ref = binding.schema_ref.ok_or_else(|| {
         RebacError::Internal("Keldra binding omitted its schema reference".into())
     })?;
     Ok(SchemaBinding {
-        scope: scope_from_proto(scope, tenant),
+        scope: expected.clone(),
         schema_ref: schema_ref_from_proto(schema_ref)?,
         binding_generation: BindingGeneration(binding.generation),
     })
@@ -823,9 +789,38 @@ fn require_latest(consistency: Consistency) -> Result<(), RebacError> {
     match consistency {
         Consistency::Latest => Ok(()),
         Consistency::AtLeast(_) | Consistency::Exact(_) => Err(RebacError::RevisionUnavailable(
-            "Keldra 0.27 does not provide reusable authorization revisions".into(),
+            "Keldra tuple reads do not support authorization revision conditions".into(),
         )),
     }
+}
+
+fn consistency_to_proto(consistency: Consistency) -> Option<AuthzConsistency> {
+    let requirement = match consistency {
+        Consistency::Latest => return None,
+        Consistency::AtLeast(AuthzRevision(revision)) => {
+            Requirement::AtLeast(AtLeastRevision { revision })
+        }
+        Consistency::Exact(AuthzRevision(revision)) => {
+            Requirement::Exact(ExactRevision { revision })
+        }
+    };
+    Some(AuthzConsistency {
+        requirement: Some(requirement),
+    })
+}
+
+fn check_revision(revision: u64, consistency: Consistency) -> Result<AuthzRevision, RebacError> {
+    let satisfied = match consistency {
+        Consistency::Latest => true,
+        Consistency::AtLeast(minimum) => revision >= minimum.0,
+        Consistency::Exact(expected) => revision == expected.0,
+    };
+    if revision == 0 || !satisfied {
+        return Err(RebacError::RevisionUnavailable(
+            "Keldra returned no matching permission-check revision".into(),
+        ));
+    }
+    Ok(AuthzRevision(revision))
 }
 
 fn check_to_proto<I: IdentityCodec>(
@@ -1054,91 +1049,6 @@ fn validate_component(value: &str, name: &str) -> Result<(), RebacError> {
     Ok(())
 }
 
-fn map_schema_status(status: Status, schema_id: &SchemaId) -> RebacError {
-    match status.code() {
-        Code::NotFound => RebacError::SchemaNotFound(schema_id.0.clone()),
-        Code::InvalidArgument => RebacError::InvalidSchema(status.message().into()),
-        _ => map_status(status),
-    }
-}
-
-fn map_binding_status(
-    status: Status,
-    schema_id: &SchemaId,
-    expected: Option<BindingGeneration>,
-) -> RebacError {
-    match status.code() {
-        Code::NotFound => RebacError::SchemaNotFound(schema_id.0.clone()),
-        Code::Aborted if status.message().contains("binding generation") => {
-            RebacError::SchemaBindingGenerationConflict {
-                expected,
-                actual: binding_generation_from_message(status.message()).map(BindingGeneration),
-            }
-        }
-        Code::Aborted | Code::FailedPrecondition => {
-            RebacError::SchemaBindingRejected(status.message().into())
-        }
-        _ => map_status(status),
-    }
-}
-
-fn binding_generation_from_message(message: &str) -> Option<u64> {
-    ["actual ", "current "].into_iter().find_map(|marker| {
-        let value = message.split(marker).nth(1)?;
-        let digits = value
-            .trim_start_matches(|character: char| !character.is_ascii_digit())
-            .split(|character: char| !character.is_ascii_digit())
-            .next()?;
-        digits.parse().ok()
-    })
-}
-
-fn map_mutation_status(status: Status, scope: &AuthzScope) -> RebacError {
-    match status.code() {
-        Code::NotFound => RebacError::SchemaBindingNotFound(scope.clone()),
-        Code::FailedPrecondition if status.message().contains("no schema binding") => {
-            RebacError::SchemaBindingNotFound(scope.clone())
-        }
-        Code::InvalidArgument => RebacError::InvalidMutation(status.message().into()),
-        _ => map_status(status),
-    }
-}
-
-fn map_read_status(status: Status, scope: &AuthzScope) -> RebacError {
-    match status.code() {
-        Code::NotFound => RebacError::SchemaBindingNotFound(scope.clone()),
-        Code::InvalidArgument => RebacError::InvalidReadRequest(status.message().into()),
-        _ => map_status(status),
-    }
-}
-
-fn map_check_status(status: Status, scope: &AuthzScope) -> RebacError {
-    match status.code() {
-        Code::NotFound => RebacError::SchemaBindingNotFound(scope.clone()),
-        Code::InvalidArgument => RebacError::InvalidTuple(status.message().into()),
-        _ => map_status(status),
-    }
-}
-
-fn map_status(status: Status) -> RebacError {
-    let message = status.message().to_owned();
-    match status.code() {
-        Code::Unauthenticated => RebacError::Unauthenticated(message),
-        Code::PermissionDenied => RebacError::PermissionDenied(message),
-        Code::Aborted | Code::AlreadyExists => RebacError::Conflict(message),
-        Code::FailedPrecondition if message.contains("AUTHZ_REVISION_EXPIRED") => {
-            RebacError::RevisionExpired(message)
-        }
-        Code::FailedPrecondition if message.contains("revision") => {
-            RebacError::RevisionUnavailable(message)
-        }
-        Code::ResourceExhausted => RebacError::ResourceExhausted(message),
-        Code::Unavailable | Code::DeadlineExceeded => RebacError::Unavailable(message),
-        Code::Internal | Code::DataLoss | Code::Unknown => RebacError::Internal(message),
-        _ => RebacError::Keldra(format!("{}: {message}", status.code())),
-    }
-}
-
 #[cfg(test)]
 #[path = "identity_tests.rs"]
 mod identity_tests;
@@ -1337,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn only_latest_consistency_is_available() {
+    fn tuple_reads_require_latest_consistency() {
         assert!(require_latest(Consistency::Latest).is_ok());
         for consistency in [
             Consistency::Exact(AuthzRevision(7)),
@@ -1366,61 +1276,81 @@ mod tests {
     }
 
     #[test]
-    fn status_mapping_distinguishes_authz_failures() {
-        assert!(matches!(
-            map_status(Status::unauthenticated("bad token")),
-            RebacError::Unauthenticated(_)
-        ));
-        assert!(matches!(
-            map_status(Status::permission_denied("forbidden")),
-            RebacError::PermissionDenied(_)
-        ));
-        assert!(matches!(
-            map_status(Status::failed_precondition(
-                "AUTHZ_REVISION_EXPIRED: no longer current"
-            )),
-            RebacError::RevisionExpired(_)
-        ));
-        assert!(matches!(
-            map_status(Status::aborted("revision conflict")),
-            RebacError::Conflict(_)
-        ));
+    fn mutation_encoding_preserves_the_callers_transaction_and_scope() {
+        let scope = AuthzScope::new("tenant", "named-realm");
+        let mutation = MutateTuplesRequest::new(
+            scope.clone(),
+            vec![TupleUpdate::Add(Tuple {
+                object: object("document", "guide"),
+                relation: "reader".into(),
+                subject: Subject::Entity(object("user", "alice")),
+            })],
+        )
+        .unwrap();
+        for id in [None, Some(99)] {
+            let (found, wire) = mutation_request(mutation.clone(), "tenant", id).unwrap();
+            assert_eq!(found, scope);
+            assert_eq!(
+                wire.scope,
+                Some(ProtoScope {
+                    tenant: String::new(),
+                    realm: "named-realm".into(),
+                })
+            );
+            assert_eq!(wire.transaction_id, id);
+            assert_eq!(wire.mutations.len(), 1);
+            assert!(matches!(
+                mutation_request(mutation.clone(), "other", id),
+                Err(RebacError::PermissionDenied(_))
+            ));
+            for unsupported in [
+                mutation.clone().with_operation_id("unsupported").unwrap(),
+                mutation.clone().with_expected_revision(AuthzRevision(1)),
+            ] {
+                assert!(matches!(
+                    mutation_request(unsupported, "tenant", id),
+                    Err(RebacError::InvalidMutation(_))
+                ));
+            }
+        }
     }
 
     #[test]
-    fn operation_status_mapping_preserves_missing_schema_and_binding() {
-        let scope = AuthzScope::new("tenant", "realm");
-        let schema_id = SchemaId("missing".into());
-        assert!(matches!(
-            map_binding_status(Status::not_found("schema missing"), &schema_id, None),
-            RebacError::SchemaNotFound(id) if id == "missing"
-        ));
-        assert!(matches!(
-            map_mutation_status(Status::not_found("binding missing"), &scope),
-            RebacError::SchemaBindingNotFound(found) if found == scope
-        ));
-        assert!(matches!(
-            map_mutation_status(
-                Status::failed_precondition("authorization realm has no schema binding"),
-                &scope,
-            ),
-            RebacError::SchemaBindingNotFound(found) if found == scope
-        ));
-        assert!(matches!(
-            map_read_status(Status::not_found("binding missing"), &scope),
-            RebacError::SchemaBindingNotFound(found) if found == scope
-        ));
-        assert!(matches!(
-            map_check_status(Status::not_found("binding missing"), &scope),
-            RebacError::SchemaBindingNotFound(found) if found == scope
-        ));
-    }
-
-    #[test]
-    fn binding_conflict_extracts_the_actual_generation_when_available() {
+    fn permission_conditions_round_trip_and_require_a_matching_check_revision() {
+        let revision = AuthzRevision(7);
+        let exact = Consistency::Exact(revision);
+        let at_least = Consistency::AtLeast(revision);
+        assert!(consistency_to_proto(Consistency::Latest).is_none());
         assert_eq!(
-            binding_generation_from_message("expected Some(3), current Some(5)"),
-            Some(5)
+            consistency_to_proto(exact).unwrap().requirement,
+            Some(Requirement::Exact(ExactRevision { revision: 7 }))
         );
+        assert_eq!(
+            consistency_to_proto(at_least).unwrap().requirement,
+            Some(Requirement::AtLeast(AtLeastRevision { revision: 7 }))
+        );
+        assert_eq!(check_revision(7, exact).unwrap(), revision);
+        assert_eq!(check_revision(8, at_least).unwrap(), AuthzRevision(8));
+        assert!(check_revision(8, exact).is_err());
+        assert!(check_revision(6, at_least).is_err());
+        assert!(check_revision(0, Consistency::Latest).is_err());
+    }
+
+    #[test]
+    fn returned_binding_cannot_switch_tenant_or_realm() {
+        let expected = AuthzScope::new("tenant", "realm");
+        for (tenant, realm) in [("other", "realm"), ("", "other")] {
+            let binding = ProtoSchemaBinding {
+                scope: Some(ProtoScope {
+                    tenant: tenant.into(),
+                    realm: realm.into(),
+                }),
+                ..Default::default()
+            };
+            assert!(matches!(
+                binding_from_proto(binding, &expected),
+                Err(RebacError::PermissionDenied(_))
+            ));
+        }
     }
 }
