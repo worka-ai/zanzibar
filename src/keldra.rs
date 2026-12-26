@@ -105,7 +105,7 @@ impl IdentityCodec for ObjectId {
                         "exact path tenant does not match the authenticated Keldra tenant".into(),
                     ));
                 }
-                // RC6 encodes exact paths relative to the authenticated tenant.
+                // Keldra encodes exact paths relative to the authenticated tenant.
                 Id::ExactPath(keldra::v1::ObjectAddress {
                     tenant: String::new(),
                     bucket,
@@ -258,12 +258,12 @@ fn mutation_request<I: IdentityCodec>(
     validate_scope(&scope, tenant)?;
     if operation_id.is_some() {
         return Err(RebacError::InvalidMutation(
-            "Keldra RC6 does not support tuple mutation replay IDs".into(),
+            "Keldra does not support tuple mutation replay IDs".into(),
         ));
     }
     if expected_revision.is_some() {
         return Err(RebacError::InvalidMutation(
-            "Keldra RC6 does not support tuple mutation authorization revision conditions".into(),
+            "Keldra does not support tuple mutation authorization revision conditions".into(),
         ));
     }
     let request = ProtoMutateTuplesRequest {
@@ -436,7 +436,7 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
         require_latest(request.consistency)?;
         if request.page_token.is_some() {
             return Err(RebacError::InvalidReadRequest(
-                "Keldra RC6 tuple pagination requires an explicit transaction".into(),
+                "Keldra tuple pagination requires an explicit transaction".into(),
             ));
         }
         if request.page_size > crate::MAX_READ_PAGE_SIZE {
@@ -462,7 +462,7 @@ impl<I: IdentityCodec> RebacEngine<I> for TypedKeldraRebacEngine<I> {
             .await?;
         if !response.next_page_token.is_empty() {
             return Err(RebacError::InvalidReadRequest(
-                "the matching tuples exceed one page; Keldra RC6 pagination requires an explicit transaction".into(),
+                "the matching tuples exceed one page; Keldra pagination requires an explicit transaction".into(),
             ));
         }
         let tuples = response
@@ -789,7 +789,7 @@ fn require_latest(consistency: Consistency) -> Result<(), RebacError> {
     match consistency {
         Consistency::Latest => Ok(()),
         Consistency::AtLeast(_) | Consistency::Exact(_) => Err(RebacError::RevisionUnavailable(
-            "Keldra RC6 tuple reads do not support authorization revision conditions".into(),
+            "Keldra tuple reads do not support authorization revision conditions".into(),
         )),
     }
 }

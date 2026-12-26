@@ -293,7 +293,7 @@ async fn schema_lifecycle_and_server_side_check_revisions() {
     assert_eq!(batch.decisions, [false, true]);
     assert!(batch.revision.unwrap().0 >= revision.0);
 
-    // Every new check opens a new transaction on RC6. A prior check's
+    // Every new check opens a new transaction on Keldra. A prior check's
     // transaction ID cannot be replayed as an exact snapshot.
     for consistency in [
         Consistency::AtLeast(AuthzRevision(u64::MAX)),

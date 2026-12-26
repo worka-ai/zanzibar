@@ -8,7 +8,7 @@ action on this object?**
 and permission checks. It suits applications whose access rules grow beyond a
 role column: shared documents, nested teams, delegated administration, tenant
 resources, public objects, and other relationship-based policies. The same
-`RebacEngine` API has a Keldra RC6 streaming backend and an optional PostgreSQL
+`RebacEngine` API has a Keldra 0.28 streaming backend and an optional PostgreSQL
 backend.
 
 With Keldra, Keldra remains the durable authority and evaluates permissions
@@ -36,24 +36,23 @@ in one PostgreSQL transaction.
 
 ## Install
 
-Use Rust 1.96 or later and install `protoc`. Set `ZANZIBAR_REV` to the Git
-commit of the 0.10.0 streaming adapter. Version 0.9.0 uses the older
-unary API.
+Use Rust 1.96 or later and install `protoc`. Zanzibar 0.10.0 uses the
+Keldra 0.28.0 streaming SDK. Version 0.9.0 used the older unary API.
 
 ```sh
-cargo add zanzibar --git https://github.com/worka-ai/zanzibar --rev "$ZANZIBAR_REV"
+cargo add zanzibar@=0.10.0
 cargo add tokio --features macros,rt-multi-thread
 cargo add serde_json
 ```
 
-Applications passing an SDK connection to Zanzibar need the same SDK revision.
-Use this dependency in `Cargo.toml`.
+Applications passing their own SDK connection to Zanzibar need the same
+[Keldra crate](https://crates.io/crates/keldra/0.28.0) in `Cargo.toml`.
 
 ```toml
-keldra = { git = "https://github.com/keldra-store/keldra.git", rev = "b1289836dd28cd6c22d3844baa8db1724a575cdf" }
+keldra = "=0.28.0"
 ```
 
-[Start Keldra and provision a tenant owner](https://github.com/keldra-store/keldra/tree/b1289836dd28cd6c22d3844baa8db1724a575cdf).
+Start Keldra and provision an isolated tenant owner.
 Configure the endpoint, exact tenant name and path to the owner credential JSON.
 
 ```sh
@@ -120,7 +119,7 @@ the test suite then exercises the adapter against that disposable service.
 
 ## Keldra integration tests
 
-Use an isolated RC6 development tenant with schema, tuple and bucket management
+Use an isolated Keldra 0.28 development tenant with schema, tuple and bucket management
 permissions. The tests create uniquely named realms, buckets and objects.
 The mode-0600 file may contain the provisioned credential JSON or the raw
 tenant client secret.
@@ -133,7 +132,7 @@ cargo test --test keldra_backend --test exact_path_backend -- --ignored --test-t
 ```
 
 To run the same tests on GitHub Actions, dispatch the PR workflow with a
-registry image reference for an accessible Keldra RC6 image. Use a digest to
+registry image reference for an accessible Keldra 0.28 image. Use a digest to
 pin the supplied image. Ordinary PR runs test the crate and PostgreSQL backend.
 
 ## Define, bind, grant, and check
@@ -242,7 +241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 The tenant credential needs Keldra's `manage_authz` permission to manage
 schemas, bindings and tuples for the tenant.
 
-RC6 stores schemas in a specific realm. `put_and_bind_schema` publishes and
+Keldra stores schemas in a specific realm. `put_and_bind_schema` publishes and
 binds in the supplied scope. For separate calls use
 `put_schema_in_scope(&scope, id, schema)`, `bind_schema(&scope, reference, generation)`
 and `get_schema_in_scope(&scope, &reference)`. The tenant-only `put_schema`
@@ -358,7 +357,7 @@ an authorization condition at commit cannot obtain that guarantee from this API.
 
 `check` and `check_many` send `Latest`, `AtLeast` or `Exact` consistency to
 Keldra. Successful checks return `Some(AuthzRevision)` from the server.
-RC6 uses the checking transaction's ID. A later check opens a new transaction,
+Keldra uses the checking transaction's ID. A later check opens a new transaction,
 so an earlier ID generally fails an `Exact` check even if no tuple changed.
 The adapter never retries with weaker consistency. Use one `check_many` call
 for up to 1,000 decisions at the same revision, in request order.
@@ -366,7 +365,7 @@ for up to 1,000 decisions at the same revision, in request order.
 Tuple reads, tuple mutations, schema publication and binding return `None`
 for authorization revisions. Schema reference revisions and binding generations
 remain separate. To change a binding, pass its current generation. A generic
-RC6 write conflict returns `RebacError::Conflict`. Reload the binding before
+Keldra write conflict returns `RebacError::Conflict`. Reload the binding before
 deciding whether to try again.
 
 `mutate_tuples` atomically commits a nonempty batch of up to 1,000 changes.

@@ -91,7 +91,7 @@ impl Call<'_> {
             (Read(_), Code::InvalidArgument) => InvalidReadRequest(message.into()),
             (Check(_, _), Code::InvalidArgument) => InvalidTuple(message.into()),
             (Bind(_, _), Code::FailedPrecondition) => SchemaBindingRejected(message.into()),
-            // RC6 maps both an expired and a future check revision to 3001.
+            // Keldra maps both an expired and a future check revision to 3001.
             // Neither can be used, and there is no evidence which one occurred.
             (
                 Check(_, Consistency::AtLeast(_) | Consistency::Exact(_)),
