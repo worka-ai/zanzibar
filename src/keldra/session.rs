@@ -26,7 +26,11 @@ struct Stream {
 
 impl Stream {
     fn usable(&self) -> bool {
-        !self.closed.load(Ordering::Relaxed) && Instant::now() < self.refresh_at
+        // The SDK can observe a peer close between operations, before a
+        // caller has seen an error. Reopen only before dispatching new work.
+        !self.closed.load(Ordering::Relaxed)
+            && !self.connection.is_closed()
+            && Instant::now() < self.refresh_at
     }
 }
 
@@ -155,3 +159,6 @@ impl ManagedSession {
         Ok(Arc::clone(&stream))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -69,9 +69,9 @@ sending application credentials.
 Applications exchange a tenant client secret for a short-lived access token.
 `KeldraRebacEngine` refreshes the token before it expires and checks that the
 authenticated tenant matches `KeldraRebacConfig.storage_tenant`. Engine clones
-share one authenticated stream. A transport failure fails the affected call.
-The engine opens a fresh stream on the next call without replaying the failed
-operation.
+share one authenticated stream. If the SDK observes a disconnect while idle,
+the next call opens a fresh stream before dispatch. A disconnect during an
+operation still fails that call. The engine never replays the operation.
 
 An application that already owns an authenticated SDK connection can pass it
 to `KeldraRebacEngine::from_connection(&connection, storage_tenant)?`, using
